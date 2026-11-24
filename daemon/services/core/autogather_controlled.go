@@ -88,6 +88,14 @@ func (c *Core) StartAutoGatherControlled(req domain.AutoGatherControlledStartReq
 			Error:        "invalid controlled session trigger",
 		}, fmt.Errorf("invalid controlled session trigger")
 	}
+	// Array/parity/Mover gate (reads fresh state; done before taking the lock).
+	if reason := c.autoGatherArrayBusyReason(); reason != "" {
+		return domain.AutoGatherControlledState{
+			Phase:        domain.AutoGatherControlledPhaseIdle,
+			GlobalDryRun: c.ctx.DryRun,
+			Error:        "array is not ready for real Auto Gather: " + reason,
+		}, fmt.Errorf("array is not ready: %s", reason)
+	}
 
 	c.autoGatherMu.Lock()
 	defer c.autoGatherMu.Unlock()
@@ -136,8 +144,18 @@ func (c *Core) StartAutoGatherControlled(req domain.AutoGatherControlledStartReq
 	c.autoGatherControlledShutdown = false
 	c.state.Status = common.OpAutoGatherReal
 
+	// Crash protection must be in place before any real work starts.
+	if err := c.writeAutoGatherControlledMarkerLocked(); err != nil {
+		c.autoGatherControlledRun = nil
+		c.state.Status = common.OpNeutral
+		reason := fmt.Sprintf("unable to persist the session marker (interruption protection): %s", err)
+		return domain.AutoGatherControlledState{
+			Phase:        domain.AutoGatherControlledPhaseIdle,
+			GlobalDryRun: c.ctx.DryRun,
+			Error:        reason,
+		}, fmt.Errorf("%s", reason)
+	}
 	autoGatherControlledLog("session started id=%s trigger=%s maxShows=%d maxBytes=%d", c.autoGatherControlledRun.SessionID, trigger, req.MaxShows, req.MaxBytes)
-	c.writeAutoGatherControlledMarkerLocked()
 	go c.autoGatherControlledLoop(req.MaxShows, req.MaxBytes)
 	return c.snapshotAutoGatherControlledLocked(), nil
 }
@@ -398,6 +416,12 @@ func (c *Core) autoGatherControlledLoop(maxShows int, maxBytes uint64) {
 			c.finalizeAutoGatherControlled(domain.AutoGatherControlledPhaseStopped, "", "", "")
 			return
 		}
+		// Between-show array gate: never interrupts an rsync, only stops
+		// before starting more work.
+		if reason := c.autoGatherArrayBusyReason(); reason != "" {
+			c.endAutoGatherControlledArrayBusy(reason)
+			return
+		}
 
 		// Fresh full library scan for real moves (actual placement changed).
 		autoGatherControlledLog("library scan started")
@@ -496,6 +520,13 @@ func (c *Core) autoGatherControlledLoop(maxShows int, maxBytes uint64) {
 			return
 		}
 
+		// Pool-resident content is Mover's job: safe pre-exec skip.
+		if pools := nonArraySourceDisks(bundle.Plan, targetPath); len(pools) > 0 {
+			c.recordAutoGatherControlledSkipped(pick.show, nonArraySourceReason(pools))
+			skipped[showPath] = struct{}{}
+			continue
+		}
+
 		// Build fingerprint.
 		fingerprint, fpErr := buildAutoGatherRealPlanFingerprint(showPath, targetDisk, targetPath, bundle.Plan)
 		if fpErr != nil {
@@ -559,6 +590,10 @@ func (c *Core) autoGatherControlledLoop(maxShows int, maxBytes uint64) {
 			c.failAutoGatherControlled(showPath, showName, "global dry-run mode is enabled")
 			return
 		}
+		if reason := c.autoGatherArrayBusyReason(); reason != "" {
+			c.endAutoGatherControlledArrayBusy(reason)
+			return
+		}
 		if c.autoGatherControlledShouldStop() {
 			c.finalizeAutoGatherControlled(domain.AutoGatherControlledPhaseStopped, "", "", "")
 			return
@@ -566,8 +601,11 @@ func (c *Core) autoGatherControlledLoop(maxShows int, maxBytes uint64) {
 
 		// Execute real Gather (Stage 3C path).
 		autoGatherControlledLog("executing %s -> %s", showPath, targetDisk)
-		c.setAutoGatherControlledOperationPhase("rsync")
 		c.setAutoGatherControlledCurrent(showPath, showName, targetDisk)
+		if err := c.setAutoGatherControlledOperationPhase("rsync"); err != nil {
+			c.failAutoGatherControlled(showPath, showName, "unable to persist the session marker before the move (interruption protection): "+err.Error())
+			return
+		}
 		execResult := c.executeAutoGatherControlledGather(freshBundle.Plan, targetPath)
 		if c.autoGatherControlledShutdownActive() {
 			return
@@ -615,13 +653,14 @@ func (c *Core) autoGatherControlledLoop(maxShows int, maxBytes uint64) {
 
 // --- Helpers for controlled orchestration state management ---
 
-func (c *Core) setAutoGatherControlledOperationPhase(phase string) {
+func (c *Core) setAutoGatherControlledOperationPhase(phase string) error {
 	c.autoGatherMu.Lock()
 	defer c.autoGatherMu.Unlock()
 	if c.autoGatherControlledRun != nil {
 		c.autoGatherControlledRun.OperationPhase = phase
-		c.writeAutoGatherControlledMarkerLocked()
+		return c.writeAutoGatherControlledMarkerLocked()
 	}
+	return nil
 }
 
 func (c *Core) setAutoGatherControlledCurrent(showPath, showName, target string) {
@@ -692,6 +731,21 @@ func (c *Core) finalizeAutoGatherControlled(phase, failedShow, failedName, reaso
 		c.autoGatherControlledRun.FailedShowName = failedName
 		c.autoGatherControlledRun.FailureReason = reason
 	}
+}
+
+// endAutoGatherControlledArrayBusy ends the session cleanly (Stopped, not
+// Failed) because the array became busy between shows. No filesystem change
+// is in progress when this is called.
+func (c *Core) endAutoGatherControlledArrayBusy(reason string) {
+	autoGatherControlledLog("ending session early: array busy: %s", reason)
+	// Set the reason before the phase becomes terminal so status readers (the
+	// scheduler watcher) never observe Stopped without it.
+	c.autoGatherMu.Lock()
+	if c.autoGatherControlledRun != nil && !c.autoGatherControlledShutdown {
+		c.autoGatherControlledRun.EndReason = "array busy: " + reason
+	}
+	c.autoGatherMu.Unlock()
+	c.finalizeAutoGatherControlled(domain.AutoGatherControlledPhaseStopped, "", "", "")
 }
 
 func (c *Core) failAutoGatherControlled(showPath, showName, reason string) {
@@ -787,7 +841,13 @@ func (c *Core) refreshUnraidForAutoGatherControlled() *domain.Unraid {
 	if autoGatherControlledRefreshHook != nil {
 		return autoGatherControlledRefreshHook(c)
 	}
-	return c.refreshUnraid()
+	// Strict: a read failure must not silently reuse stale disk state.
+	unraid, err := c.refreshUnraidStrict()
+	if err != nil {
+		autoGatherControlledLog("array refresh failed: %s", err)
+		return nil
+	}
+	return unraid
 }
 
 func (c *Core) scanForAutoGatherControlled() domain.AutoGatherScanResult {
@@ -929,12 +989,19 @@ func (c *Core) autoGatherControlledMarkerPath() string {
 	return filepath.Join(dir, autoGatherControlledMarkerFile)
 }
 
-func (c *Core) writeAutoGatherControlledMarkerLocked() {
+// writeAutoGatherControlledMarkerLocked persists the session marker
+// atomically and returns any error. Callers that gate real work on crash
+// protection (session start, before each rsync) must check the error; other
+// callers rely on the logged warning.
+func (c *Core) writeAutoGatherControlledMarkerLocked() error {
 	if c.autoGatherControlledRun == nil {
-		return
+		return nil
 	}
 	path := c.autoGatherControlledMarkerPath()
-	_ = os.MkdirAll(filepath.Dir(path), 0755)
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		logger.Red("autoGatherControlled: unable to create marker directory: %s", err)
+		return err
+	}
 	marker := autoGatherControlledMarker{
 		SessionID:       c.autoGatherControlledRun.SessionID,
 		StartedAt:       c.autoGatherControlledRun.StartedAt,
@@ -952,15 +1019,49 @@ func (c *Core) writeAutoGatherControlledMarkerLocked() {
 	}
 	data, err := json.MarshalIndent(marker, "", "  ")
 	if err != nil {
-		return
+		logger.Red("autoGatherControlled: unable to encode marker: %s", err)
+		return err
 	}
-	_ = os.WriteFile(path, append(data, '\n'), 0644)
+	if err := writeFileAtomic(path, append(data, '\n'), 0644); err != nil {
+		logger.Red("autoGatherControlled: unable to write marker %s: %s", path, err)
+		return err
+	}
+	return nil
 }
 
-func (c *Core) writeAutoGatherControlledMarker() {
+// writeFileAtomic writes data to a temp file in the same directory, syncs it,
+// and renames it over path so readers never see a partial file.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func (c *Core) writeAutoGatherControlledMarker() error {
 	c.autoGatherMu.Lock()
 	defer c.autoGatherMu.Unlock()
-	c.writeAutoGatherControlledMarkerLocked()
+	return c.writeAutoGatherControlledMarkerLocked()
 }
 
 func (c *Core) removeAutoGatherControlledMarkerLocked(force bool) {

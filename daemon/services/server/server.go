@@ -131,6 +131,7 @@ func (s *Server) Start() error {
 	protected.POST("/auto-gather/controlled/acknowledge", s.autoGatherControlledAcknowledge, s.requireCSRF)
 	protected.GET("/auto-gather/controlled/status", s.autoGatherControlledStatus)
 	protected.GET("/auto-gather/schedule", s.autoGatherScheduleGet)
+	protected.GET("/auto-gather/array-gate", s.autoGatherArrayGate)
 	protected.PUT("/auto-gather/schedule", s.autoGatherScheduleSet, s.requireCSRF)
 	protected.GET("/logs", s.getLog)
 	protected.PUT("/config/dryRun", s.toggleDryRun, s.requireCSRF)
@@ -477,6 +478,12 @@ func (s *Server) autoGatherControlledAcknowledge(c echo.Context) error {
 
 func (s *Server) autoGatherControlledStatus(c echo.Context) error {
 	return c.JSON(200, s.core.GetAutoGatherControlledState())
+}
+
+// autoGatherArrayGate is read-only: it reports whether real Auto Gather work
+// would be allowed right now (array, parity, disk health, Mover).
+func (s *Server) autoGatherArrayGate(c echo.Context) error {
+	return c.JSON(200, s.core.AutoGatherArrayGate())
 }
 
 func (s *Server) autoGatherScheduleGet(c echo.Context) error {

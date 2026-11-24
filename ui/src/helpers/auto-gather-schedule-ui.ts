@@ -52,10 +52,11 @@ export function formatScheduleResult(
     skipped_busy: 'Skipped — another operation was active',
     skipped_interrupted: 'Skipped — interrupted session requires acknowledgement',
     skipped_disabled: 'Skipped — scheduler disabled',
+    skipped_array_busy: 'Skipped — array busy (parity check, disk problem or Mover)',
     started: 'Started',
     completed: 'Completed',
     failed: 'Failed',
-    stopped: 'Stopped — operator requested Stop',
+    stopped: 'Stopped',
     start_failed: 'Failed to start',
   };
   const base = labels[result] || result;
@@ -68,9 +69,27 @@ export function formatScheduleResult(
     ) {
       return `${base} — ${detail}`;
     }
-    if (result === 'skipped_busy') {
+    if (result === 'skipped_busy' || result === 'skipped_array_busy') {
       return `${base} (${detail})`;
     }
   }
   return base;
+}
+
+export interface ArrayGateView {
+  busy: boolean;
+  reason?: string;
+  mover?: boolean;
+  checkedAt?: string;
+}
+
+/** One-line readiness summary for the array gate indicator. */
+export function formatArrayGate(gate?: ArrayGateView | null): string {
+  if (!gate) {
+    return 'Array readiness unknown';
+  }
+  if (!gate.busy) {
+    return 'Array ready — no parity activity, disks healthy, Mover idle';
+  }
+  return `Array busy — ${gate.reason || 'real Auto Gather is blocked'}`;
 }

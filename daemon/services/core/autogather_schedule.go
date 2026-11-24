@@ -147,8 +147,14 @@ func (c *Core) evaluateAutoGatherSchedule() {
 	}
 
 	// Persist occurrence identity BEFORE any start attempt so restarts cannot
-	// double-fire the same local occurrence.
-	c.recordScheduleAttempt(id, domain.ScheduleResultStarted, "evaluating scheduled occurrence", "", now)
+	// double-fire the same local occurrence. If that claim cannot be persisted,
+	// do not start: a restart could otherwise run the same occurrence twice.
+	if err := c.recordScheduleAttempt(id, domain.ScheduleResultStarted, "evaluating scheduled occurrence", "", now); err != nil {
+		detail := fmt.Sprintf("unable to persist schedule state; not starting: %s", err)
+		_ = c.recordScheduleAttempt(id, domain.ScheduleResultStartFailed, detail, "", now)
+		logger.Red("autoGatherSchedule: %s", detail)
+		return
+	}
 
 	if c.ctx != nil && c.ctx.DryRun {
 		c.recordScheduleAttempt(id, domain.ScheduleResultSkippedDryRun, "Global Dry Run is enabled", "", now)
@@ -162,6 +168,11 @@ func (c *Core) evaluateAutoGatherSchedule() {
 	}
 	if reason := c.scheduleConflictReason(); reason != "" {
 		c.recordScheduleAttempt(id, domain.ScheduleResultSkippedBusy, reason, "", now)
+		logger.Blue("autoGatherSchedule: skipped %s — %s", id, reason)
+		return
+	}
+	if reason := c.autoGatherArrayBusyReason(); reason != "" {
+		c.recordScheduleAttempt(id, domain.ScheduleResultSkippedArrayBusy, reason, "", now)
 		logger.Blue("autoGatherSchedule: skipped %s — %s", id, reason)
 		return
 	}
@@ -238,6 +249,11 @@ func (c *Core) watchScheduledControlledSession(occurrenceID, sessionID string) {
 			return
 		case domain.AutoGatherControlledPhaseStopped:
 			detail := formatScheduleSessionDetail(state)
+			if state.EndReason != "" {
+				detail = state.EndReason + " — " + detail
+			} else {
+				detail = "operator requested Stop — " + detail
+			}
 			c.recordScheduleTerminal(occurrenceID, domain.ScheduleResultStopped, detail, state.SessionID)
 			return
 		case domain.AutoGatherControlledPhaseInterrupted:
@@ -268,7 +284,7 @@ func humanBytesApprox(bytes uint64) string {
 	return fmt.Sprintf("%d bytes", bytes)
 }
 
-func (c *Core) recordScheduleAttempt(occurrenceID, result, detail, sessionID string, now time.Time) {
+func (c *Core) recordScheduleAttempt(occurrenceID, result, detail, sessionID string, now time.Time) error {
 	c.scheduleMu.Lock()
 	defer c.scheduleMu.Unlock()
 	c.scheduleState.LastAttemptedOccurrence = occurrenceID
@@ -281,7 +297,11 @@ func (c *Core) recordScheduleAttempt(occurrenceID, result, detail, sessionID str
 	if result != domain.ScheduleResultStarted {
 		c.scheduleState.LastEndedAt = now.Format(time.RFC3339)
 	}
-	_ = c.persistAutoGatherScheduleLocked()
+	if err := c.persistAutoGatherScheduleLocked(); err != nil {
+		logger.Red("autoGatherSchedule: unable to persist schedule state: %s", err)
+		return err
+	}
+	return nil
 }
 
 func (c *Core) recordScheduleTerminal(occurrenceID, result, detail, sessionID string) {
@@ -297,7 +317,9 @@ func (c *Core) recordScheduleTerminal(occurrenceID, result, detail, sessionID st
 	if sessionID != "" {
 		c.scheduleState.LastSessionID = sessionID
 	}
-	_ = c.persistAutoGatherScheduleLocked()
+	if err := c.persistAutoGatherScheduleLocked(); err != nil {
+		logger.Red("autoGatherSchedule: unable to persist schedule state: %s", err)
+	}
 }
 
 // GetAutoGatherScheduleStatus returns the server-authoritative schedule view.
@@ -642,13 +664,5 @@ func (c *Core) persistAutoGatherScheduleLocked() error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+	return writeFileAtomic(path, data, 0o600)
 }

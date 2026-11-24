@@ -53,6 +53,10 @@ func (c *Core) PrepareAutoGatherReal(req domain.AutoGatherRealPrepareRequest) do
 		result.Error = err.Error()
 		return result
 	}
+	if reason := c.autoGatherArrayBusyReason(); reason != "" {
+		result.Error = "array is not ready for a real Auto Gather move: " + reason
+		return result
+	}
 
 	c.autoGatherMu.Lock()
 	if c.isAutoGatherRealExecutionBusyLocked() {
@@ -92,7 +96,14 @@ func (c *Core) PrepareAutoGatherReal(req domain.AutoGatherRealPrepareRequest) do
 	c.autoGatherRealState.GlobalDryRun = c.ctx.DryRun
 	c.autoGatherMu.Unlock()
 
-	c.state.Unraid = c.refreshUnraid()
+	freshUnraid, refreshErr := c.refreshUnraidStrict()
+	if refreshErr != nil {
+		reason := "unable to read array state: " + refreshErr.Error()
+		c.failAutoGatherRealPrepare(reason)
+		result.Error = reason
+		return result
+	}
+	c.state.Unraid = freshUnraid
 
 	bundle, cancelled := c.buildAutoGatherRealCanonicalBundle(showPath, req.Stage2RecommendedTarget, req.Stage2EstimatedMoveBytes)
 	if cancelled {
@@ -121,6 +132,12 @@ func (c *Core) PrepareAutoGatherReal(req domain.AutoGatherRealPrepareRequest) do
 	if err := validateAutoGatherGatherTarget(bundle.Plan, targetPath); err != nil {
 		c.failAutoGatherRealPrepare(err.Error())
 		result.Error = err.Error()
+		return result
+	}
+	if pools := nonArraySourceDisks(bundle.Plan, targetPath); len(pools) > 0 {
+		reason := nonArraySourceReason(pools)
+		c.failAutoGatherRealPrepare(reason)
+		result.Error = reason
 		return result
 	}
 
@@ -220,6 +237,10 @@ func (c *Core) ExecuteAutoGatherReal(req domain.AutoGatherRealExecuteRequest) (d
 	}
 	if strings.TrimSpace(req.PreparationID) == "" {
 		state.Error = "missing preparation token"
+		return state, fmt.Errorf("%s", state.Error)
+	}
+	if reason := c.autoGatherArrayBusyReason(); reason != "" {
+		state.Error = "array is not ready for a real Auto Gather move: " + reason
 		return state, fmt.Errorf("%s", state.Error)
 	}
 
@@ -378,7 +399,12 @@ func (c *Core) autoGatherRealExecuteAsync(prepared *domain.AutoGatherRealPrepare
 	}
 
 	c.setAutoGatherRealOperationPhase("revalidation")
-	c.state.Unraid = c.refreshUnraid()
+	freshUnraid, refreshErr := c.refreshUnraidStrict()
+	if refreshErr != nil {
+		c.finalizeAutoGatherRealFailed("unable to read array state during revalidation: " + refreshErr.Error())
+		return
+	}
+	c.state.Unraid = freshUnraid
 
 	bundle, cancelled := c.buildAutoGatherRealCanonicalBundle(prepared.ShowPath, prepared.Stage2Target, prepared.EstimatedMoveBytes)
 	if cancelled || c.autoGatherRealShouldStop() {
@@ -431,7 +457,16 @@ func (c *Core) autoGatherRealExecuteAsync(prepared *domain.AutoGatherRealPrepare
 	}
 
 	c.setAutoGatherRealOperationPhase("verification")
-	c.state.Unraid = c.refreshUnraid()
+	if verifyUnraid, verifyErr := c.refreshUnraidStrict(); verifyErr != nil {
+		c.finalizeAutoGatherRealCompleted(domain.AutoGatherRealVerification{
+			Passed:     false,
+			TargetDisk: targetDisk,
+			Message:    "verification could not run: unable to read array state: " + verifyErr.Error(),
+		})
+		return
+	} else {
+		c.state.Unraid = verifyUnraid
+	}
 	verification := c.verifyAutoGatherRealMove(prepared.ShowPath, targetDisk)
 	c.finalizeAutoGatherRealCompleted(verification)
 }
@@ -446,12 +481,18 @@ func (c *Core) validateAutoGatherRealExecutionGates(prepared *domain.AutoGatherR
 	if c.isAutoGatherDryRunActive() {
 		return fmt.Errorf("Auto Gather dry-run is active")
 	}
+	if reason := c.autoGatherArrayBusyReason(); reason != "" {
+		return fmt.Errorf("array is not ready for a real Auto Gather move: %s", reason)
+	}
 	if err := c.validateAutoGatherShowUnderLibrary(prepared.ShowPath); err != nil {
 		return err
 	}
 	vdisk := plan.VDisks[targetPath]
 	if vdisk == nil || vdisk.Bin == nil || len(vdisk.Bin.Items) == 0 {
 		return fmt.Errorf("canonical Gather target has no executable items")
+	}
+	if pools := nonArraySourceDisks(plan, targetPath); len(pools) > 0 {
+		return fmt.Errorf("%s", nonArraySourceReason(pools))
 	}
 	name := diskNameFromMountPath(targetPath)
 	if !autogather.IsArrayDiskName(name) {
@@ -534,7 +575,19 @@ func classifyGatherRealResult(op *domain.Operation, moveBytes uint64, stopReques
 		case common.CmdFlagged:
 			return gatherExecResult{outcome: gatherExecUncertain, reason: cmd.Reason}
 		case common.CmdStopped:
-			return gatherExecResult{outcome: gatherExecCancelled, reason: "stopped by the user"}
+			// commandInterrupted marks every interrupted command as Stopped,
+			// including genuine rsync failures (e.g. exit 11/12, unsafe path).
+			// Only a requested stop is a cancellation; anything else is a failure
+			// and must carry the rsync reason. Callers still check their own
+			// stop flags first (Stage 3D uses its controlled stop flag).
+			if stopRequested {
+				return gatherExecResult{outcome: gatherExecCancelled, reason: "stopped by the user"}
+			}
+			reason := strings.TrimSpace(cmd.Reason)
+			if reason == "" {
+				reason = "rsync command did not complete"
+			}
+			return gatherExecResult{outcome: gatherExecUncertain, reason: "rsync command failed: " + reason}
 		}
 	}
 	if stopRequested {
@@ -667,6 +720,44 @@ func sourceDisksFromGatherPlan(plan *domain.Plan, targetPath string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// nonArraySourceDisks returns the sorted unique names of non-array mounts
+// (cache and other pools) that would be rsync sources for the target Bin.
+// Auto Gather must never move pool-resident data itself: that is Mover's job,
+// and doing it concurrently with Mover or an import risks deleting files that
+// are still being written.
+func nonArraySourceDisks(plan *domain.Plan, targetPath string) []string {
+	if plan == nil {
+		return nil
+	}
+	vdisk := plan.VDisks[targetPath]
+	if vdisk == nil || vdisk.Bin == nil {
+		return nil
+	}
+	set := map[string]struct{}{}
+	for _, item := range vdisk.Bin.Items {
+		if item == nil {
+			continue
+		}
+		name := diskNameFromMountPath(item.Location)
+		if !autogather.IsArrayDiskName(name) {
+			if name == "" {
+				name = item.Location
+			}
+			set[name] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(set))
+	for name := range set {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func nonArraySourceReason(pools []string) string {
+	return fmt.Sprintf("show has content on %s; waiting for Mover (Auto Gather only moves data between array disks)", strings.Join(pools, ", "))
 }
 
 // buildAutoGatherRealPlanFingerprint derives a deterministic identity for the

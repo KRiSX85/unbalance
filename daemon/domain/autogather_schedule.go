@@ -20,6 +20,7 @@ const (
 	ScheduleResultSkippedBusy        = "skipped_busy"
 	ScheduleResultSkippedInterrupted = "skipped_interrupted"
 	ScheduleResultSkippedDisabled    = "skipped_disabled"
+	ScheduleResultSkippedArrayBusy   = "skipped_array_busy"
 	ScheduleResultStarted            = "started"
 	ScheduleResultCompleted          = "completed"
 	ScheduleResultFailed             = "failed"

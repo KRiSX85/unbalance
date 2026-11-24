@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  formatArrayGate,
   formatScheduleDescription,
   formatScheduleResult,
   normalizeScheduleFrequency,
@@ -10,6 +11,29 @@ import {
 describe('schedule UI helpers', () => {
   it('formats skipped dry-run clearly', () => {
     expect(formatScheduleResult('skipped_dry_run')).toContain('Global Dry Run');
+  });
+
+  it('formats array-busy skips with the reason', () => {
+    const text = formatScheduleResult(
+      'skipped_array_busy',
+      'parity check, sync or rebuild is running or paused (mdResync=0, mdResyncPos=7)',
+    );
+    expect(text).toContain('array busy');
+    expect(text).toContain('mdResyncPos=7');
+  });
+
+  it('formats stopped with the server-provided reason', () => {
+    expect(formatScheduleResult('stopped', 'array busy: Mover is running — 1 shows, 2.0 GB moved')).toBe(
+      'Stopped — array busy: Mover is running — 1 shows, 2.0 GB moved',
+    );
+  });
+
+  it('formats the array gate indicator', () => {
+    expect(formatArrayGate(null)).toContain('unknown');
+    expect(formatArrayGate({ busy: false })).toContain('Array ready');
+    expect(formatArrayGate({ busy: true, reason: 'array disk not healthy: disk7: DISK_DSBL' })).toBe(
+      'Array busy — array disk not healthy: disk7: DISK_DSBL',
+    );
   });
 
   it('formats completed with detail', () => {

@@ -248,6 +248,7 @@ export interface AutoGatherControlledState {
   requiresAcknowledgement?: boolean;
   canAcknowledge?: boolean;
   trigger?: string;
+  endReason?: string;
   libraryRevision?: number;
   librarySummary?: AutoGatherLibrarySummary;
 }

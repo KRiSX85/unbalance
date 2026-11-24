@@ -66,6 +66,20 @@ func (c *Core) getStatus() (*domain.Unraid, error) {
 	return getArrayData()
 }
 
+// autoGatherStrictRefreshHook replaces getArrayData in tests (strict Auto
+// Gather refreshes only; manual Gather/Scatter keep refreshUnraid).
+var autoGatherStrictRefreshHook func(c *Core) (*domain.Unraid, error)
+
+// refreshUnraidStrict reads fresh array state and never falls back to the
+// previously cached state. Auto Gather real-execution paths use it so that a
+// read failure cannot hide parity activity, disk problems, or free-space changes.
+func (c *Core) refreshUnraidStrict() (*domain.Unraid, error) {
+	if autoGatherStrictRefreshHook != nil {
+		return autoGatherStrictRefreshHook(c)
+	}
+	return getArrayData()
+}
+
 func (c *Core) refreshUnraid() *domain.Unraid {
 	unraid := c.state.Unraid
 
@@ -100,11 +114,7 @@ func getArrayData() (*domain.Unraid, error) {
 	syncErrs := file.Section("").Key("sbSyncErrs").String()
 	unraid.SyncErrs, _ = strconv.ParseUint(syncErrs, 10, 64)
 
-	resync := file.Section("").Key("mdResync").String()
-	unraid.Resync, _ = strconv.ParseUint(resync, 10, 64)
-
-	resyncPos := file.Section("").Key("mdResyncPos").String()
-	unraid.ResyncPos, _ = strconv.ParseUint(resyncPos, 10, 64)
+	unraid.Resync, unraid.ResyncPos, unraid.ResyncKnown = resyncStateFromIni(file)
 
 	mdState := file.Section("").Key("mdState").String()
 	unraid.State = mdState
@@ -226,8 +236,63 @@ func getArrayData() (*domain.Unraid, error) {
 	sort.Slice(disks, func(i, j int) bool { return disks[i].ID < disks[j].ID })
 
 	unraid.Disks = disks
+	unraid.ArrayDiskIssues = arrayDiskIssuesFromIni(file)
 
 	return unraid, nil
+}
+
+// resyncStateFromIni reads mdResync and mdResyncPos from var.ini. known is
+// true only when both keys are present and parse as unsigned integers; an
+// absent key yields "" which fails to parse, so presence and validity are
+// checked together.
+func resyncStateFromIni(file *ini.File) (resync, resyncPos uint64, known bool) {
+	if file == nil {
+		return 0, 0, false
+	}
+	resync, resyncErr := strconv.ParseUint(strings.TrimSpace(file.Section("").Key("mdResync").String()), 10, 64)
+	resyncPos, resyncPosErr := strconv.ParseUint(strings.TrimSpace(file.Section("").Key("mdResyncPos").String()), 10, 64)
+	return resync, resyncPos, resyncErr == nil && resyncPosErr == nil
+}
+
+// arrayDiskIssuesFromIni returns "<name>: <status>" for every assigned Data or
+// Parity disk whose status is not DISK_OK. Only the exact status DISK_NP
+// (an empty, unassigned slot) is ignored; DISK_NP_DSBL and every other
+// non-OK status (disabled, emulated, invalid, new, wrong) is reported. It
+// also reports an issue when no assigned Data disk is found at all.
+func arrayDiskIssuesFromIni(file *ini.File) []string {
+	issues := make([]string, 0)
+	if file == nil {
+		return []string{"disks.ini unavailable"}
+	}
+	assignedData := 0
+	for _, section := range file.Sections() {
+		name := section.Key("name").String()
+		if name == "" {
+			continue
+		}
+		diskType := section.Key("type").String()
+		if diskType != "Data" && diskType != "Parity" {
+			continue
+		}
+		status := section.Key("status").String()
+		if diskType == "Data" && status != "DISK_NP" {
+			assignedData++
+		}
+		if status == "DISK_OK" || status == "DISK_NP" {
+			continue
+		}
+		if status == "" {
+			status = "unknown status"
+		}
+		issues = append(issues, fmt.Sprintf("%s: %s", name, status))
+	}
+	sort.Strings(issues)
+	// Fail closed if no assigned data disk could be identified (e.g. a
+	// changed disks.ini format): health cannot be confirmed.
+	if assignedData == 0 {
+		issues = append(issues, "no assigned array data disks found in disks.ini; disk health cannot be confirmed")
+	}
+	return issues
 }
 
 func (c *Core) GetTree(path, id string) domain.Branch {
