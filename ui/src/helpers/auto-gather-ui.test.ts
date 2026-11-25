@@ -200,6 +200,27 @@ describe('Auto Gather Stage 3C confirmation recovery', () => {
     expect(canCancelAutoGatherRealPrepare(status)).toBe(true);
   });
 
+  it('disables Confirm when the daemon reports canExecuteNow=false', () => {
+    const status = preparedStatus({ globalDryRun: false });
+    expect(
+      canConfirmAutoGatherRealMove({
+        globalDryRun: false,
+        prepared: {
+          ...status.prepared!,
+          executable: true,
+          canExecuteNow: false,
+          executionBlockedReasons: ['Global Dry Run is enabled'],
+        },
+      }),
+    ).toBe(false);
+    expect(
+      canConfirmAutoGatherRealMove({
+        globalDryRun: false,
+        prepared: { ...status.prepared!, executable: true, canExecuteNow: true },
+      }),
+    ).toBe(true);
+  });
+
   it('keeps Cancel available after reload of a valid prepared state', () => {
     const status = preparedStatus({ globalDryRun: false });
     expect(canCancelAutoGatherRealPrepare(status)).toBe(true);

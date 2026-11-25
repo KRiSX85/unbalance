@@ -163,7 +163,11 @@ export interface AutoGatherRealPrepareResult {
   estimatedMoveBytes?: number;
   targetFreeBytes?: number;
   projectedTargetFreeBytes?: number;
+  /** Plan feasibility only (the target has items to move). */
   executable: boolean;
+  /** Whether EXECUTE would currently be accepted; advisory, the server re-checks. */
+  canExecuteNow?: boolean;
+  executionBlockedReasons?: string[];
   issues?: string[];
   permissionWarnings?: AutoGatherRealPermissionWarnings;
   emptyFolderOnlyDisks?: string[];

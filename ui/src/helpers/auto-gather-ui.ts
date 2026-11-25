@@ -149,6 +149,10 @@ export function canConfirmAutoGatherRealMove(opts: {
   if (!opts.prepared?.preparationId || !opts.prepared.executable) {
     return false;
   }
+  // The daemon's current-permission flag; absent from older responses.
+  if (opts.prepared.canExecuteNow === false) {
+    return false;
+  }
   if (isAutoGatherRealPrepareExpired(opts.prepared.expiresAt, opts.nowMs)) {
     return false;
   }
