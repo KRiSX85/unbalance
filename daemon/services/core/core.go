@@ -6,6 +6,7 @@ import (
 	"os"
 	"regexp"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/teris-io/shortid"
@@ -65,7 +66,10 @@ type Core struct {
 	pendingPlans   map[string]*planTicket
 	pendingPlansMu sync.Mutex
 
-	stopped bool
+	// stopped is the Stop latch shared by rsync monitoring and verification.
+	// It is written by request handlers and read by operation goroutines
+	// (including hashing goroutines), so it must be atomic.
+	stopped atomic.Bool
 
 	autoGatherMu            sync.RWMutex
 	autoGatherRun           *domain.AutoGatherDryRunState
@@ -239,7 +243,7 @@ func (c *Core) mailboxHandler() {
 			go c.replay(ref.OperationID)
 
 		case common.CommandStop:
-			c.stopped = true
+			c.stopped.Store(true)
 			c.requestAutoGatherDryRunStop()
 			c.requestAutoGatherRealStop()
 			c.StopAutoGatherControlled()

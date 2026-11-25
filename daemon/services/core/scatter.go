@@ -190,6 +190,7 @@ func (c *Core) scatterMove(planID string) {
 		return
 	}
 
+	c.clearStopLatchForAdmission()
 	c.state.Status = common.OpScatterMove
 	c.state.Unraid = c.refreshUnraid()
 	c.state.Operation = c.createScatterOperation(plan)
@@ -205,6 +206,7 @@ func (c *Core) scatterCopy(planID string) {
 		return
 	}
 
+	c.clearStopLatchForAdmission()
 	c.state.Status = common.OpScatterCopy
 	c.state.Unraid = c.refreshUnraid()
 	c.state.Operation = c.createScatterOperation(plan)
@@ -279,6 +281,7 @@ func (c *Core) scatterValidate(operationID string) {
 		return
 	}
 
+	c.clearStopLatchForAdmission()
 	c.state.Status = common.OpScatterValidate
 	c.state.Unraid = c.refreshUnraid()
 	c.state.Operation = c.createScatterValidateOperation(operation)

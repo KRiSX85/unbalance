@@ -202,10 +202,9 @@ func (c *Core) requestAutoGatherDryRunStop() {
 	}
 	c.autoGatherMu.Unlock()
 
-	// Existing rsync cooperative-stop flag. Safe to set even when not in rsync;
-	// Stage 3B execution clears it only when a stop is not already pending.
-	c.stopped = true
-
+	// The generic Stop latch is deliberately NOT set here: a Stop aimed at
+	// the dry run must not cancel an unrelated operation. The dry run's own
+	// Gather operation sees this request through runStopRequested.
 	if accepted {
 		autoGatherDryRunLog("stop requested")
 		autoGatherDryRunLog("stopping")
@@ -846,12 +845,9 @@ func (c *Core) executeGatherPlanDryRunSync(plan *domain.Plan, targetPath string)
 	moveBytes := plan.VDisks[targetPath].Bin.Size
 
 	prevStatus := c.state.Status
+	c.clearStopLatchForAdmission()
 	c.state.Status = common.OpGatherMove
 	c.autoGatherDryRunExec = true
-	// Only clear the rsync stop latch when Stage 3B stop is not already pending.
-	if !c.autoGatherShouldStop() {
-		c.stopped = false
-	}
 	defer func() {
 		c.autoGatherDryRunExec = false
 		if c.isAutoGatherDryRunActive() {

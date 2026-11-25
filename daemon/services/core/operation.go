@@ -48,6 +48,10 @@ func (c *Core) runOperation(opName string) {
 	}
 
 	operation.Started = time.Now()
+	// The generic Stop latch is cleared at admission (clearStopLatchForAdmission),
+	// never here and never per item: a Stop accepted after admission, or while
+	// an item is being verified or deleted, stops the operation before the
+	// next item.
 
 	if c.ctx.NotifyTransfer == 2 {
 		c.notifyCommandsToRun(opName, operation)
@@ -60,9 +64,8 @@ func (c *Core) runOperation(opName string) {
 	commandsExecuted := make([]string, 0)
 
 	for _, command := range operation.Commands {
-		// Cooperative stop during Auto Gather dry-run or real execution.
-		if (c.autoGatherDryRunExec && c.autoGatherShouldStop()) ||
-			(c.autoGatherRealExec && c.autoGatherRealShouldStop()) {
+		// Cooperative Stop before each item, for every operation kind.
+		if c.stopped.Load() || c.runStopRequested() {
 			command.Status = common.CmdStopped
 			command.Reason = "stopped by the user"
 			cmd := fmt.Sprintf(`rsync %s %s %s`, operation.RsyncStrArgs, strconv.Quote(command.Entry), strconv.Quote(command.Dst))
@@ -169,12 +172,6 @@ func (c *Core) runCommand(operation *domain.Operation, command *domain.Command) 
 		paths.DstRoot,
 	)
 
-	// make sure the command will run, unless Auto Gather already requested Stop
-	if !((c.autoGatherDryRunExec && c.autoGatherShouldStop()) ||
-		(c.autoGatherRealExec && c.autoGatherRealShouldStop())) {
-		c.stopped = false
-	}
-
 	// Test-only substitute for the rsync process (no /proc monitoring needed).
 	if rsyncRunHook != nil {
 		return rsyncRunHook(c, operation, command, args)
@@ -253,8 +250,8 @@ func (c *Core) monitorRsync(operation *domain.Operation, command *domain.Command
 	procFd := "/proc/" + pid + "/fd/3"
 
 	for {
-		// c.stopped will be true if the user has stopped the command via the gui
-		if c.stopped {
+		// A generic Stop, or a Stop for the Auto Gather run that owns this operation.
+		if c.stopped.Load() || c.runStopRequested() {
 			retcode = 99
 			break
 		}
@@ -349,6 +346,33 @@ func (c *Core) commandInterrupted(opName string, operation *domain.Operation, co
 	command.Transferred = cmdTransferred
 
 	c.endOperation(subject, headline, commandsExecuted, operation)
+}
+
+// runStopRequested reports a Stop that belongs to the Auto Gather run that
+// owns the current operation. The exec flags are set only while that run's
+// own Gather operation is executing, and each session flag only counts while
+// its session is active, so neither an idle-session Stop nor a stale flag
+// from a finished session can cancel an unrelated operation.
+func (c *Core) runStopRequested() bool {
+	if c.autoGatherDryRunExec {
+		return c.autoGatherShouldStop()
+	}
+	if !c.autoGatherRealExec {
+		return false
+	}
+	c.autoGatherMu.RLock()
+	defer c.autoGatherMu.RUnlock()
+	if c.autoGatherRealStopRequested && c.isAutoGatherRealExecutionBusyLocked() {
+		return true
+	}
+	return c.autoGatherControlledStopPendingLocked()
+}
+
+// clearStopLatchForAdmission clears the generic Stop latch when an operation
+// is admitted, BEFORE its status makes Stop acceptable. A Stop accepted from
+// then on is never lost before the worker starts.
+func (c *Core) clearStopLatchForAdmission() {
+	c.stopped.Store(false)
 }
 
 // rsyncRunHook replaces rsync execution in tests. It must set command.Status
@@ -534,6 +558,7 @@ func (c *Core) removeSourceByID(operationID, commandID string) {
 		return
 	}
 
+	c.clearStopLatchForAdmission()
 	c.state.Status = operation.OpKind
 	c.state.Operation = &operation
 	c.state.Unraid = c.refreshUnraid()
@@ -610,6 +635,7 @@ func (c *Core) replay(operationID string) {
 		return
 	}
 
+	c.clearStopLatchForAdmission()
 	c.state.Status = operation.OpKind
 	c.state.Operation = c.createReplayOperation(operation)
 	c.state.Unraid = c.refreshUnraid()

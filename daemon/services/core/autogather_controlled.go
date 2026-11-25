@@ -175,7 +175,8 @@ func (c *Core) StopAutoGatherControlled() domain.AutoGatherControlledState {
 		}
 	}
 	c.autoGatherMu.Unlock()
-	c.stopped = true
+	// Not the generic Stop latch: only this session's own operations see the
+	// request (runStopRequested), so an idle-session Stop affects nothing else.
 	if accepted {
 		autoGatherControlledLog("stop requested")
 	}
@@ -312,6 +313,15 @@ func (c *Core) autoGatherControlledBlocksRealOps() bool {
 	c.autoGatherMu.RLock()
 	defer c.autoGatherMu.RUnlock()
 	return c.autoGatherControlledBlocksRealOpsLocked()
+}
+
+// autoGatherControlledStopPendingLocked reports a Stop for a session that is
+// still running. A Stop flag left over from a finished session is ignored.
+func (c *Core) autoGatherControlledStopPendingLocked() bool {
+	if c.autoGatherControlledShutdown {
+		return true
+	}
+	return c.autoGatherControlledStopRequested && c.isAutoGatherControlledActiveLocked()
 }
 
 func (c *Core) autoGatherControlledShouldStop() bool {

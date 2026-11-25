@@ -376,7 +376,8 @@ func (c *Core) requestAutoGatherRealStop() {
 		}
 	}
 	c.autoGatherMu.Unlock()
-	c.stopped = true
+	// Not the generic Stop latch: only this session's own operation sees the
+	// request (runStopRequested), so an idle-session Stop affects nothing else.
 	if accepted {
 		autoGatherRealLog("stop requested")
 	}
@@ -535,11 +536,9 @@ func (c *Core) executeGatherPlanRealSync(plan *domain.Plan, targetPath string) g
 	moveBytes := plan.VDisks[targetPath].Bin.Size
 
 	prevStatus := c.state.Status
+	c.clearStopLatchForAdmission()
 	c.state.Status = common.OpGatherMove
 	c.autoGatherRealExec = true
-	if !c.autoGatherRealShouldStop() {
-		c.stopped = false
-	}
 	defer func() {
 		c.autoGatherRealExec = false
 		if c.isAutoGatherRealExecutionBusy() {
