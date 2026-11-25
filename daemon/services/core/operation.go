@@ -440,6 +440,11 @@ func (c *Core) removeSourceByID(operationID, commandID string) {
 		c.publishOperationError("unable to remove source: %s", err)
 		return
 	}
+	if reason := c.historyActionBlockedReason("Remove source", operation); reason != "" {
+		logger.Yellow("removeSource: %s", reason)
+		c.publishOperationError("unable to remove source: %s", reason)
+		return
+	}
 
 	c.state.Status = operation.OpKind
 	c.state.Operation = &operation
@@ -504,6 +509,11 @@ func (c *Core) replay(operationID string) {
 	if err != nil {
 		logger.Yellow("replay: %s", err)
 		c.publishOperationError("unable to replay operation: %s", err)
+		return
+	}
+	if reason := c.historyActionBlockedReason("Replay", operation); reason != "" {
+		logger.Yellow("replay: %s", reason)
+		c.publishOperationError("unable to replay operation: %s", reason)
 		return
 	}
 

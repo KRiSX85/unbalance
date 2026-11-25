@@ -273,6 +273,11 @@ func (c *Core) scatterValidate(operationID string) {
 		c.publishOperationError("unable to start scatter validate: %s", err)
 		return
 	}
+	if reason := c.historyActionBlockedReason("Scatter Validate", operation); reason != "" {
+		logger.Yellow("scatterValidate: %s", reason)
+		c.publishOperationError("unable to start scatter validate: %s", reason)
+		return
+	}
 
 	c.state.Status = common.OpScatterValidate
 	c.state.Unraid = c.refreshUnraid()
