@@ -82,6 +82,28 @@ func (c *Core) runOperation(opName string) {
 		command.Entry = paths.Entry
 
 		cmd := fmt.Sprintf(`rsync %s %s %s`, operation.RsyncStrArgs, strconv.Quote(paths.Entry), strconv.Quote(paths.DstRoot))
+
+		// Shared destination preflight for Move operations (manual Gather/
+		// Scatter and Auto Gather): a differing file already at the destination
+		// would be overwritten by rsync, so the item is not transferred at all.
+		var deleteOpts deletionOptions
+		if isMoveOperation(operation) {
+			pre, preErr := preflightDestination(command)
+			if preErr != nil || len(pre.Conflicts) > 0 {
+				reason := pre.Summary()
+				if preErr != nil {
+					reason = "destination preflight failed: " + preErr.Error()
+				}
+				command.Status = common.CmdFlagged
+				command.Reason = reason
+				operation.Line = fmt.Sprintf("skipping %s: %s", filepath.Join(paths.SrcRoot, paths.Entry), reason)
+				logger.Yellow("%s", operation.Line)
+				c.publishOperationSocket(&domain.Packet{Topic: common.EventTransferProgress, Payload: operation})
+				continue
+			}
+			deleteOpts = deletionOptions{HashRel: pre.Duplicates, PreTransfer: pre.Source}
+		}
+
 		logger.Blue("command started: (src: %s) %s ", paths.SrcRoot, cmd)
 
 		operation.Line = cmd
@@ -94,12 +116,41 @@ func (c *Core) runOperation(opName string) {
 			return
 		}
 
-		c.commandCompleted(operation, command)
+		halted := c.commandCompleted(operation, command, deleteOpts)
 
 		commandsExecuted = append(commandsExecuted, cmd)
+
+		if halted {
+			// A source entry changed during deletion: a writer is active, so
+			// no further items are transferred or deleted in this operation.
+			c.operationHaltedAfterDeletion(opName, operation, command, commandsExecuted)
+			return
+		}
 	}
 
 	c.operationCompleted(opName, operation, commandsExecuted)
+}
+
+func isMoveOperation(operation *domain.Operation) bool {
+	return operation != nil && (operation.OpKind == common.OpGatherMove || operation.OpKind == common.OpScatterMove)
+}
+
+// operationHaltedAfterDeletion ends an operation whose verified deletion
+// halted part-way. The halted command keeps its Flagged status and reason.
+func (c *Core) operationHaltedAfterDeletion(opName string, operation *domain.Operation, command *domain.Command, commandsExecuted []string) {
+	operation.Finished = time.Now()
+	subject := fmt.Sprintf("unbalanced - %s operation INTERRUPTED", strings.ToUpper(opName))
+	headline := fmt.Sprintf("Operation stopped: source deletion halted for %s: %s", filepath.Join(command.Src, command.Entry), command.Reason)
+	logger.Yellow("%s", headline)
+	c.publishOperationSocket(&domain.Packet{Topic: common.EventOperationError, Payload: fmt.Sprintf("%s operation was stopped because a source file changed during deletion. Check log (%s) for details.", opName, c.ctx.Paths.LogFile)})
+
+	percent, _, _ := progress(operation.BytesToTransfer, operation.BytesTransferred, operation.Finished.Sub(operation.Started))
+	speed := c.calculateSpeed(operation)
+	operation.Completed = percent
+	operation.Speed = speed
+	operation.Remaining = remainingAtSpeed(operation.BytesToTransfer, operation.BytesTransferred, speed)
+
+	c.endOperation(subject, headline, commandsExecuted, operation)
 }
 
 func (c *Core) runCommand(operation *domain.Operation, command *domain.Command) (uint64, error) {
@@ -122,6 +173,11 @@ func (c *Core) runCommand(operation *domain.Operation, command *domain.Command) 
 	if !((c.autoGatherDryRunExec && c.autoGatherShouldStop()) ||
 		(c.autoGatherRealExec && c.autoGatherRealShouldStop())) {
 		c.stopped = false
+	}
+
+	// Test-only substitute for the rsync process (no /proc monitoring needed).
+	if rsyncRunHook != nil {
+		return rsyncRunHook(c, operation, command, args)
 	}
 
 	// start rsync command
@@ -295,7 +351,12 @@ func (c *Core) commandInterrupted(opName string, operation *domain.Operation, co
 	c.endOperation(subject, headline, commandsExecuted, operation)
 }
 
-func (c *Core) commandCompleted(operation *domain.Operation, command *domain.Command) {
+// rsyncRunHook replaces rsync execution in tests. It must set command.Status
+// (CmdCompleted, CmdFlagged or CmdStopped) like runCommand does.
+var rsyncRunHook func(c *Core, operation *domain.Operation, command *domain.Command, args []string) (uint64, error)
+
+// commandCompleted returns true when verified deletion halted part-way.
+func (c *Core) commandCompleted(operation *domain.Operation, command *domain.Command, deleteOpts deletionOptions) bool {
 	text := "Command Finished"
 	logger.Blue("%s", text)
 
@@ -323,51 +384,78 @@ func (c *Core) commandCompleted(operation *domain.Operation, command *domain.Com
 	showPotentiallyPrunedItems(operation, command)
 
 	// Non-dry-run Gather/Scatter Move deletes each successfully transferred source
-	// immediately after its rsync command completes — not deferred to operationCompleted.
-	c.handleItemDeletion(operation, command)
+	// immediately after its rsync command completes — not deferred to operationCompleted —
+	// but only entries verified at the destination (see verified_delete.go).
+	return c.handleItemDeletion(operation, command, deleteOpts)
 }
 
-func (c *Core) handleItemDeletion(operation *domain.Operation, command *domain.Command) {
-	if !operation.DryRun && (operation.OpKind == common.OpScatterMove || operation.OpKind == common.OpGatherMove) {
-		// Never delete after interrupted, flagged, or otherwise non-successful rsync.
-		if command.Status == common.CmdFlagged || command.Status == common.CmdStopped {
-			reason := "flagged"
-			if command.Status == common.CmdStopped {
-				reason = "stopped"
-			}
-			msg := fmt.Sprintf("skipping:deletion:(rsync command was %s):(%s)", reason, filepath.Join(command.Dst, command.Entry))
-			operation.Line = msg
-
-			packet := &domain.Packet{Topic: common.EventTransferProgress, Payload: operation}
-			c.publishOperationSocket(packet)
-			logger.Yellow("%s", msg)
-
-			return
+// handleItemDeletion performs verified source deletion for a completed Move
+// command. Anything not verified at the destination is retained and the
+// command is Flagged with a reason; it returns true when deletion halted
+// part-way because a source entry changed.
+func (c *Core) handleItemDeletion(operation *domain.Operation, command *domain.Command, opts deletionOptions) bool {
+	if operation.DryRun || !isMoveOperation(operation) {
+		return false
+	}
+	// Never delete after interrupted, flagged, or otherwise non-successful rsync.
+	if command.Status == common.CmdFlagged || command.Status == common.CmdStopped {
+		reason := "flagged"
+		if command.Status == common.CmdStopped {
+			reason = "stopped"
 		}
-
-		operation.Line = fmt.Sprintf("Removing source %s", filepath.Join(command.Src, command.Entry))
+		msg := fmt.Sprintf("skipping:deletion:(rsync command was %s):(%s)", reason, filepath.Join(command.Dst, command.Entry))
+		operation.Line = msg
 
 		packet := &domain.Packet{Topic: common.EventTransferProgress, Payload: operation}
 		c.publishOperationSocket(packet)
+		logger.Yellow("%s", msg)
 
-		removed, pruned, err := removeTransferredSource(command, operation.OpKind == common.OpGatherMove)
-		if err != nil {
-			msg := fmt.Sprintf("Unable to remove source folder (%s): %s", filepath.Join(command.Src, command.Entry), err)
-			operation.Line = msg
-			command.Reason = msg
-
-			packet := &domain.Packet{Topic: common.EventTransferProgress, Payload: operation}
-			c.publishOperationSocket(packet)
-
-			logger.Yellow("%s", msg)
-			return
-		}
-
-		logger.Blue("removed:(%s)", removed)
-		for _, parent := range pruned {
-			logger.Blue("pruned:(%s)", parent)
-		}
+		return false
 	}
+
+	operation.Line = fmt.Sprintf("Verifying and removing source %s", filepath.Join(command.Src, command.Entry))
+	c.publishOperationSocket(&domain.Packet{Topic: common.EventTransferProgress, Payload: operation})
+
+	opts.PruneParents = operation.OpKind == common.OpGatherMove
+	result, err := verifiedRemoveSource(command, opts)
+	for _, warning := range result.Warnings {
+		logger.Yellow("deletion:warning:%s", warning)
+	}
+	command.Removed = len(result.Removed)
+	command.Retained = len(result.Retained)
+
+	if err != nil {
+		command.Status = common.CmdFlagged
+		command.Reason = "source retained: verification could not run: " + err.Error()
+		operation.Line = command.Reason
+		logger.Yellow("%s (%s)", command.Reason, filepath.Join(command.Src, command.Entry))
+		c.publishOperationSocket(&domain.Packet{Topic: common.EventTransferProgress, Payload: operation})
+		return false
+	}
+
+	if !result.Complete() {
+		command.Status = common.CmdFlagged
+		command.Reason = result.Summary()
+		operation.Line = command.Reason
+		logger.Yellow("deletion:incomplete:(%s): %s", filepath.Join(command.Src, command.Entry), command.Reason)
+		for _, entry := range result.Retained {
+			logger.Yellow("deletion:retained:(%s): %s", entry.Path, entry.Reason)
+		}
+		for _, removed := range result.Removed {
+			logger.Blue("deletion:removed:(%s)", removed)
+		}
+		c.publishOperationSocket(&domain.Packet{Topic: common.EventTransferProgress, Payload: operation})
+		return result.Halted
+	}
+
+	logger.Blue("removed:(%s):entries(%d):hardlinked(%d)", filepath.Join(command.Src, command.Entry), len(result.Removed), result.Hardlinked)
+	if result.Hardlinked > 0 {
+		logger.Yellow("deletion:note:(%s): %d hardlinked file(s) removed from the source; their space is only freed when no other link remains", filepath.Join(command.Src, command.Entry), result.Hardlinked)
+	}
+	for _, parent := range result.Pruned {
+		logger.Blue("pruned:(%s)", parent)
+	}
+	return false
 }
 
 func (c *Core) operationCompleted(opName string, operation *domain.Operation, commandsExecuted []string) {
@@ -470,11 +558,16 @@ func (c *Core) performRemoveSource(operation *domain.Operation, cmd *domain.Comm
 		// correctly and the UI can display a proper feedback for this command
 		command.Status = common.CmdSourceRemoval
 
-		c.handleItemDeletion(operation, command)
-
-		command.Status = common.CmdCompleted
+		// No pre-transfer destination inventory exists for a later removal, so
+		// every file is content-hashed before its source is deleted.
+		c.handleItemDeletion(operation, command, deletionOptions{HashAll: true})
 
 		text := "Removal completed"
+		if command.Status == common.CmdSourceRemoval {
+			command.Status = common.CmdCompleted
+		} else {
+			text = "Removal incomplete: " + command.Reason
+		}
 		operation.Line = text
 		logger.Blue("%s", text)
 

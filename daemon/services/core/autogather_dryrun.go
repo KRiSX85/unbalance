@@ -456,6 +456,13 @@ func (c *Core) autoGatherDryRunLoop() {
 			return
 		}
 
+		// Report destination conflicts as the real run would (shared preflight).
+		if conflicts := planDestinationConflicts(plan, targetPath); len(conflicts) > 0 {
+			c.recordAutoGatherSkipped(pick.show, destinationConflictReason(conflicts))
+			skipped[pick.show.Path] = struct{}{}
+			continue
+		}
+
 		if c.autoGatherShouldStop() {
 			c.finalizeAutoGatherDryRun(domain.AutoGatherDryRunPhaseStopped, "", "")
 			return

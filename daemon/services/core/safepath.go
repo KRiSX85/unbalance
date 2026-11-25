@@ -247,40 +247,6 @@ func (c *Core) validateCommandForExecution(command *domain.Command) (safeTransfe
 	return validateCommandForExecution(command, c.allowedTransferRoots())
 }
 
-func removeTransferredSource(command *domain.Command, pruneParents bool) (string, []string, error) {
-	paths, err := safeCommandPaths(command)
-	if err != nil {
-		return "", nil, err
-	}
-
-	if _, err := os.Stat(paths.DstPath); err != nil {
-		if os.IsNotExist(err) {
-			return paths.SrcPath, nil, fmt.Errorf("destination is missing; refusing source deletion: %s", paths.DstPath)
-		}
-
-		return paths.SrcPath, nil, fmt.Errorf("unable to inspect destination %s: %w", paths.DstPath, err)
-	}
-
-	if err := validateSymlinkBoundary(paths.SrcRoot, paths.SrcPath); err != nil {
-		return paths.SrcPath, nil, err
-	}
-
-	if err := validateSymlinkBoundary(paths.DstRoot, paths.DstPath); err != nil {
-		return paths.SrcPath, nil, err
-	}
-
-	if err := os.RemoveAll(paths.SrcPath); err != nil {
-		return paths.SrcPath, nil, err
-	}
-
-	if !pruneParents {
-		return paths.SrcPath, nil, nil
-	}
-
-	pruned, err := pruneEmptyParents(paths.SrcRoot, paths.Entry)
-	return paths.SrcPath, pruned, err
-}
-
 func pruneEmptyParents(srcRoot, entry string) ([]string, error) {
 	root, err := cleanRoot(srcRoot)
 	if err != nil {

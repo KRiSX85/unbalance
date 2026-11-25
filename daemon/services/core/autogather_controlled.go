@@ -585,6 +585,14 @@ func (c *Core) autoGatherControlledLoop(maxShows int, maxBytes uint64) {
 			return
 		}
 
+		// Shared destination preflight (same check runOperation enforces):
+		// skip before any transfer rather than fail mid-session.
+		if conflicts := planDestinationConflicts(freshBundle.Plan, freshPath); len(conflicts) > 0 {
+			c.recordAutoGatherControlledSkipped(pick.show, destinationConflictReason(conflicts))
+			skipped[showPath] = struct{}{}
+			continue
+		}
+
 		// Stage 3C execution gates.
 		if c.ctx.DryRun {
 			c.failAutoGatherControlled(showPath, showName, "global dry-run mode is enabled")

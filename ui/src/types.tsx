@@ -345,6 +345,10 @@ export interface Command {
   transferred: number;
   status: CommandStatus;
   reason: string;
+  /** Source entries removed by verified deletion (Move operations). */
+  removed?: number;
+  /** Source entries kept because they could not be verified at the destination. */
+  retained?: number;
 }
 
 export interface Operation {

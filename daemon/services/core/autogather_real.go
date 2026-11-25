@@ -140,6 +140,12 @@ func (c *Core) PrepareAutoGatherReal(req domain.AutoGatherRealPrepareRequest) do
 		result.Error = reason
 		return result
 	}
+	if conflicts := planDestinationConflicts(bundle.Plan, targetPath); len(conflicts) > 0 {
+		reason := destinationConflictReason(conflicts)
+		c.failAutoGatherRealPrepare(reason)
+		result.Error = reason
+		return result
+	}
 
 	sourceDisks := sourceDisksFromGatherPlan(bundle.Plan, targetPath)
 	emptyFolders := c.emptyFolderOnlyDisksForShow(showPath)
@@ -493,6 +499,9 @@ func (c *Core) validateAutoGatherRealExecutionGates(prepared *domain.AutoGatherR
 	}
 	if pools := nonArraySourceDisks(plan, targetPath); len(pools) > 0 {
 		return fmt.Errorf("%s", nonArraySourceReason(pools))
+	}
+	if conflicts := planDestinationConflicts(plan, targetPath); len(conflicts) > 0 {
+		return fmt.Errorf("%s", destinationConflictReason(conflicts))
 	}
 	name := diskNameFromMountPath(targetPath)
 	if !autogather.IsArrayDiskName(name) {

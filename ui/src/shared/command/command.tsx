@@ -55,6 +55,12 @@ export const Command: React.FunctionComponent<Props> = ({
           {command.reason}
         </div>
       )}
+      {!!command.retained && command.retained > 0 && (
+        <div className="col-span-12 text-xs text-yellow-700 dark:text-yellow-500">
+          Source not fully removed: {command.removed || 0} entries removed,{' '}
+          {command.retained} kept on the source disk (see log for paths).
+        </div>
+      )}
     </div>
   );
 };

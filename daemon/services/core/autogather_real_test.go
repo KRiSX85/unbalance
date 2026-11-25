@@ -511,7 +511,7 @@ func TestInterruptedRealRsyncDoesNotDeleteSource(t *testing.T) {
 	cmd := &domain.Command{Status: common.CmdStopped, Entry: "episode.mkv", Src: "/mnt/disk2", Dst: "/mnt/disk1"}
 	c := newCoreForRealTest()
 	c.autoGatherRealExec = true
-	c.handleItemDeletion(op, cmd)
+	c.handleItemDeletion(op, cmd, deletionOptions{})
 	if !strings.Contains(op.Line, "skipping:deletion") {
 		t.Fatalf("stopped command must skip deletion, line=%q", op.Line)
 	}
@@ -522,7 +522,7 @@ func TestFailedRealRsyncDoesNotDeleteSource(t *testing.T) {
 	cmd := &domain.Command{Status: common.CmdFlagged, Entry: "episode.mkv", Src: "/mnt/disk2", Dst: "/mnt/disk1"}
 	c := newCoreForRealTest()
 	c.autoGatherRealExec = true
-	c.handleItemDeletion(op, cmd)
+	c.handleItemDeletion(op, cmd, deletionOptions{})
 	if !strings.Contains(op.Line, "skipping:deletion") {
 		t.Fatalf("flagged command must skip deletion, line=%q", op.Line)
 	}

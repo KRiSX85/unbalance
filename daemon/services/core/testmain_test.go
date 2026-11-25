@@ -15,6 +15,9 @@ func TestMain(m *testing.M) {
 	autoGatherArrayGateHook = defaultTestArrayGate
 	autoGatherStrictRefreshHook = defaultTestStrictRefresh
 	moverActiveHook = func() (bool, string) { return false, "" }
+	// Auto Gather tests use synthetic /mnt plans that do not exist on disk;
+	// destination preflight is exercised with temp dirs in dedicated tests.
+	autoGatherDestinationConflictsHook = func(plan *domain.Plan, targetPath string) []string { return nil }
 	os.Exit(m.Run())
 }
 
