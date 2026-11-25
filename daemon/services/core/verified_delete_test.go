@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -385,31 +384,29 @@ func TestVerifiedDeletePreExistingDuplicateHashed(t *testing.T) {
 	// Same size and mtime at the destination, different content.
 	mustWriteFile(t, filepath.Join(r.dst, rel), "BBBB")
 	touchFixed(t, filepath.Join(r.dst, rel))
-	hash := map[string]struct{}{rel: {}}
 
-	res, _ := removeWithSnapshot(t, vdCommand(r, vdItem), deletionOptions{HashRel: hash})
+	res, _ := removeWithSnapshot(t, vdCommand(r, vdItem), deletionOptions{})
 	if res.Complete() || !retainedContains(res, "content differs") || !exists(filepath.Join(r.src, rel)) {
 		t.Fatalf("differing duplicate must be retained: %+v", res)
 	}
 
-	// Without hashing the metadata check alone would have accepted it.
 	r2 := newVDRoots(t)
 	writeMirroredFile(t, r2.src, r2.dst, rel, "AAAA")
-	res2, _ := removeWithSnapshot(t, vdCommand(r2, vdItem), deletionOptions{HashRel: map[string]struct{}{rel: {}}})
+	res2, _ := removeWithSnapshot(t, vdCommand(r2, vdItem), deletionOptions{})
 	if !res2.Complete() {
 		t.Fatalf("identical duplicate must be deleted: %+v", res2)
 	}
 }
 
-func TestVerifiedDeleteHashAllForRemoveSource(t *testing.T) {
+func TestVerifiedDeleteNoSnapshotForRemoveSourceStillHashes(t *testing.T) {
 	r := newVDRoots(t)
 	rel := filepath.Join(vdItem, "e01.mkv")
 	writeMirroredFile(t, r.src, r.dst, rel, "AAAA")
 	mustWriteFile(t, filepath.Join(r.dst, rel), "BBBB")
 	touchFixed(t, filepath.Join(r.dst, rel))
-	res, _ := removeWithSnapshot(t, vdCommand(r, vdItem), deletionOptions{HashAll: true})
+	res, _ := verifiedRemoveSource(vdCommand(r, vdItem), deletionOptions{NoSnapshot: true})
 	if res.Complete() || !retainedContains(res, "content differs") {
-		t.Fatalf("HashAll must catch same-metadata differences: %+v", res)
+		t.Fatalf("History Remove Source must catch same-metadata differences: %+v", res)
 	}
 }
 
@@ -417,10 +414,8 @@ func TestVerifiedDeleteHashErrorRetains(t *testing.T) {
 	r := newVDRoots(t)
 	rel := filepath.Join(vdItem, "e01.mkv")
 	writeMirroredFile(t, r.src, r.dst, rel, "AAAA")
-	prev := sha256FileHook
-	sha256FileHook = func(path string) (string, error) { return "", errors.New("I/O error") }
-	t.Cleanup(func() { sha256FileHook = prev })
-	res, _ := removeWithSnapshot(t, vdCommand(r, vdItem), deletionOptions{HashAll: true})
+	setContentHashHook(t, func(side, path string, chunk int) error { return errors.New("I/O error") })
+	res, _ := removeWithSnapshot(t, vdCommand(r, vdItem), deletionOptions{})
 	if res.Complete() || !retainedContains(res, "unable to hash") {
 		t.Fatalf("hash failure must retain: %+v", res)
 	}
@@ -430,17 +425,17 @@ func TestVerifiedDeleteSourceChangedWhileHashingRetains(t *testing.T) {
 	r := newVDRoots(t)
 	rel := filepath.Join(vdItem, "e01.mkv")
 	writeMirroredFile(t, r.src, r.dst, rel, "AAAA")
-	prev := sha256FileHook
-	var calls int32
-	sha256FileHook = func(path string) (string, error) {
-		if atomic.AddInt32(&calls, 1) == 1 {
-			mustWriteFile(t, filepath.Join(r.src, rel), "AAAA") // rewrite during hashing
-			touchFixed(t, filepath.Join(r.src, rel))
+	var once sync.Once
+	setContentHashHook(t, func(side, path string, chunk int) error {
+		if side == "source" {
+			once.Do(func() {
+				mustWriteFile(t, filepath.Join(r.src, rel), "AAAA") // same bytes, rewritten during hashing
+				touchFixed(t, filepath.Join(r.src, rel))
+			})
 		}
-		return "same", nil
-	}
-	t.Cleanup(func() { sha256FileHook = prev })
-	res, _ := removeWithSnapshot(t, vdCommand(r, vdItem), deletionOptions{HashAll: true})
+		return nil
+	})
+	res, _ := removeWithSnapshot(t, vdCommand(r, vdItem), deletionOptions{})
 	if res.Complete() || !retainedContains(res, "changed while hashing") {
 		t.Fatalf("change during hashing must retain: %+v", res)
 	}
@@ -609,7 +604,7 @@ func TestVerifiedDeleteUnremovableSourceHaltsAndReports(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !res.Halted || res.Complete() || !strings.Contains(res.HaltReason, "unable to remove") {
+	if !res.Halted || res.Complete() || !strings.Contains(res.HaltReason, "unable to quarantine") {
 		t.Fatalf("unremovable file must halt with a reason: %+v", res)
 	}
 	if !exists(filepath.Join(dir, "e01.mkv")) {
@@ -644,9 +639,6 @@ func TestPreflightDestination(t *testing.T) {
 	if err != nil || len(pre.Conflicts) != 0 {
 		t.Fatalf("identical files are duplicates, not conflicts: %v %+v", err, pre)
 	}
-	if _, ok := pre.Duplicates[filepath.Join(vdItem, "e01.mkv")]; !ok {
-		t.Fatalf("expected pre-existing duplicates: %v", pre.Duplicates)
-	}
 
 	cases := map[string]func(r vdRoots){
 		"differing file": func(r vdRoots) {
@@ -677,7 +669,7 @@ func TestPreflightDestination(t *testing.T) {
 	mustMkdirAll(t, filepath.Join(r3.src, vdItem))
 	mustWriteFile(t, filepath.Join(r3.src, vdItem, "new.mkv"), "x")
 	pre3, err := preflightDestination(vdCommand(r3, vdItem))
-	if err != nil || len(pre3.Conflicts) != 0 || len(pre3.Duplicates) != 0 {
+	if err != nil || len(pre3.Conflicts) != 0 {
 		t.Fatalf("absent destination is not a conflict: %v %+v", err, pre3)
 	}
 }

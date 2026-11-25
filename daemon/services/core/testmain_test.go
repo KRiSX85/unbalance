@@ -18,6 +18,9 @@ func TestMain(m *testing.M) {
 	// Auto Gather tests use synthetic /mnt plans that do not exist on disk;
 	// destination preflight is exercised with temp dirs in dedicated tests.
 	autoGatherDestinationConflictsHook = func(plan *domain.Plan, targetPath string) []string { return nil }
+	// Temp source and destination roots share one filesystem in tests;
+	// production requires different devices (see verified_delete.go).
+	allowSameFilesystemRoots = true
 	os.Exit(m.Run())
 }
 

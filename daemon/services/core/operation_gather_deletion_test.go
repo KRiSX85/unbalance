@@ -49,7 +49,7 @@ func TestGatherHandleItemDeletionSuccessfulCommandRemovesVerifiedSource(t *testi
 	c := newCoreForReserved(1, "Gb")
 	op := &domain.Operation{DryRun: false, OpKind: common.OpGatherMove}
 	cmd := &domain.Command{Status: common.CmdCompleted, Entry: rel, Src: roots["disk2"], Dst: roots["disk8"] + "/"}
-	if halted := c.handleItemDeletion(op, cmd, deletionOptions{PreTransfer: snapshotFor(t, cmd)}); halted {
+	if outcome := c.handleItemDeletion(op, cmd, deletionOptions{PreTransfer: snapshotFor(t, cmd)}); outcome != deletionContinue {
 		t.Fatal("unexpected halt")
 	}
 	if cmd.Status != common.CmdCompleted || cmd.Retained != 0 {

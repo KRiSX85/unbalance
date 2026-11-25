@@ -16,10 +16,6 @@ import (
 // replace the destination's version before any deletion check could run.
 type destinationPreflight struct {
 	Conflicts []string
-	// Duplicates are source paths (relative to the source root) whose
-	// destination already holds a regular file with the same size and mtime.
-	// rsync may skip them without copying, so deletion hashes them.
-	Duplicates map[string]struct{}
 	// Source is the identity of every source entry captured BEFORE rsync
 	// starts; deletion requires each entry to be unchanged since then.
 	Source map[string]fileIdentity
@@ -39,10 +35,28 @@ func (p destinationPreflight) Summary() string {
 // preflightDestination walks the source item (never following symlinks) and
 // classifies each destination counterpart. It is read-only.
 func preflightDestination(command *domain.Command) (destinationPreflight, error) {
-	result := destinationPreflight{Duplicates: map[string]struct{}{}, Source: map[string]fileIdentity{}}
+	result := destinationPreflight{Source: map[string]fileIdentity{}}
 	paths, err := safeCommandPaths(command)
 	if err != nil {
 		return result, err
+	}
+	// A quarantine file selected directly (or a path inside a quarantine-named
+	// folder) is never an ordinary source item.
+	if quarantineComponent(paths.Entry) != "" {
+		result.Conflicts = append(result.Conflicts, fmt.Sprintf("%s: selected item is an abandoned quarantine file from an interrupted deletion (or inside one); it is never transferred or deleted automatically", paths.SrcPath))
+		return result, nil
+	}
+	// Abandoned quarantine files from an interrupted deletion must be dealt
+	// with by the operator first: never transfer or act on them.
+	leftovers, err := findQuarantineLeftovers(paths.SrcRoot, paths.Entry)
+	if err != nil {
+		return result, err
+	}
+	for _, path := range leftovers {
+		result.Conflicts = append(result.Conflicts, fmt.Sprintf("%s: abandoned quarantine file from an interrupted deletion (inspect it, then rename it back or remove it manually)", path))
+	}
+	if len(leftovers) > 0 {
+		return result, nil
 	}
 	dstCache := map[string]error{}
 	err = filepath.WalkDir(paths.SrcPath, func(path string, d fs.DirEntry, walkErr error) error {
@@ -89,9 +103,9 @@ func preflightDestination(command *domain.Command) (destinationPreflight, error)
 		case sfi.Mode().IsRegular():
 			if sfi.Size() != dfi.Size() || sfi.ModTime().Unix() != dfi.ModTime().Unix() {
 				result.Conflicts = append(result.Conflicts, fmt.Sprintf("%s: a different file already exists at the destination", dstPath))
-				return nil
 			}
-			result.Duplicates[rel] = struct{}{}
+			// A same-size, same-mtime file is a possible duplicate: rsync may
+			// skip it, and verified deletion hashes it like every other file.
 		case sfi.Mode()&os.ModeSymlink != 0:
 			srcLink, err1 := os.Readlink(path)
 			dstLink, err2 := os.Readlink(dstPath)

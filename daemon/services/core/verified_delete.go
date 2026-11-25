@@ -1,30 +1,54 @@
 package core
 
 import (
-	"crypto/sha256"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
+
+	"golang.org/x/sys/unix"
 
 	"unbalance/daemon/domain"
 )
 
-// Verified source deletion (Milestone 2).
+// Verified source deletion.
 //
 // A source item is deleted only after every entry in it has been verified at
-// the destination, and each entry is re-checked immediately before its own
-// unlink. Deletion is NOT atomic: entries are removed one at a time, so if a
-// source entry changes during the deletion pass, entries already removed stay
-// removed. Every removed entry had been verified at the destination, so a
-// partial deletion splits the item across disks without losing data. The pass
-// halts at the first change and the result reports exactly what was removed
-// and what was retained.
+// the destination (content-hashed, fsynced, identity-checked; see
+// content_verify.go). All filesystem access after the inventory goes through
+// pinned directory descriptors confined to each disk root (pinned_tree.go).
+//
+// Each regular file or symlink is removed in three steps inside its pinned
+// source directory:
+//
+//  1. exact identity check (device, inode, size, mtime, ctime, type);
+//  2. no-overwrite rename to a private quarantine name in the same directory;
+//  3. identity check of the quarantined object (device, inode, size, mtime,
+//     type, link count), then unlink of the quarantine name.
+//
+// If step 3 finds a different object, the rename is undone (no-overwrite) and
+// deletion halts. This turns a replacement of the final name between the check
+// and the removal (for example a writer renaming a new file over it) into a
+// detected, restored condition rather than deletion of the new file.
+//
+// What it does NOT eliminate: our own rename updates ctime, so step 3 cannot
+// compare ctime. An in-place write to the same inode that preserves size and
+// mtime, landing in the microseconds between steps 1 and 3, is not detected.
+// A process deliberately targeting the private quarantine name could still
+// interfere. Deletion is not atomic across an item: if a change halts it
+// part-way, entries already removed stay removed (each was verified) and the
+// result reports exactly what was removed and retained.
+//
+// Interrupted quarantine: a crash between steps 2 and 3 leaves a file named
+// ".unbalance-delete-<id>-<name>" in the source directory. Such files are
+// never deleted or overwritten automatically. Any relevant leftover makes the
+// preflight and the deletion of that item fail closed with an explanation,
+// until the operator inspects it and renames or removes it manually.
 
 type manifestKind int
 
@@ -63,21 +87,19 @@ type retainedEntry struct {
 
 type deletionOptions struct {
 	PruneParents bool
-	// HashRel lists source paths (relative to the source root) that already
-	// existed at the destination before the transfer with matching size and
-	// mtime. rsync may skip those without copying, so their content is hashed.
-	HashRel map[string]struct{}
-	// HashAll hashes every regular file (History "Remove source", where no
-	// pre-transfer destination inventory exists).
-	HashAll bool
+	// NoSnapshot is set only by History "Remove source", where no pre-transfer
+	// inventory exists. Every regular file is content-hashed in all cases.
+	NoSnapshot bool
 	// PreTransfer is the source identity snapshot taken by the destination
 	// preflight immediately BEFORE rsync started (keyed by path relative to
 	// the source root). Every entry must still be present with an identical
 	// identity, otherwise it changed or appeared during the transfer and the
-	// item is retained. ctime changes on any write or timestamp reset, so this
-	// detects same-size and same-second rewrites. Required unless HashAll is
-	// set: without it deletion refuses to run (fail closed).
+	// item is retained. Required unless NoSnapshot is set (fail closed).
 	PreTransfer map[string]fileIdentity
+	// Cancel reports a Stop request. It is polled between entries, between
+	// directory fsyncs and inside the hashing loops; a Stop before the first
+	// removal retains the whole item.
+	Cancel func() bool
 }
 
 type deletionResult struct {
@@ -86,14 +108,21 @@ type deletionResult struct {
 	Retained   []retainedEntry
 	Warnings   []string
 	Hardlinked int
-	Halted     bool // deletion pass stopped because a source entry changed
+	Halted     bool // deletion pass stopped part-way
 	HaltReason string
-	Pruned     []string
+	Cancelled  bool // Stop arrived before deletion began; nothing was removed
+	// Quarantined lists quarantine paths that could not be restored to their
+	// original names. They are kept for manual recovery, never deleted.
+	Quarantined []string
+	// Leftovers lists abandoned quarantine files from an earlier interrupted
+	// deletion that blocked this item.
+	Leftovers []string
+	Pruned    []string
 }
 
 // Complete reports whether the item was fully removed with nothing retained.
 func (r deletionResult) Complete() bool {
-	return !r.Halted && len(r.Retained) == 0
+	return !r.Halted && !r.Cancelled && len(r.Retained) == 0 && len(r.Leftovers) == 0
 }
 
 // Summary is a one-line operator-facing description of a non-complete result.
@@ -110,9 +139,21 @@ func (r deletionResult) Summary() string {
 	if len(r.Retained) > maxShown {
 		more = fmt.Sprintf(" and %d more", len(r.Retained)-maxShown)
 	}
+	if len(r.Leftovers) > 0 {
+		return fmt.Sprintf("source retained: abandoned quarantine file(s) from an interrupted deletion found: %s. "+
+			"They are never removed automatically; inspect them, then rename them back or remove them manually before retrying",
+			strings.Join(r.Leftovers, "; "))
+	}
+	if r.Cancelled {
+		return "source retained: verification stopped by the user before any deletion"
+	}
+	stranded := ""
+	if len(r.Quarantined) > 0 {
+		stranded = fmt.Sprintf("; quarantined copies that could not be restored (kept, rename back manually): %s", strings.Join(r.Quarantined, "; "))
+	}
 	if r.Halted {
-		return fmt.Sprintf("partial deletion: removed %d of %d entries; stopped because %s; remaining source kept: %s%s",
-			len(r.Removed), r.Total, r.HaltReason, strings.Join(examples, "; "), more)
+		return fmt.Sprintf("partial deletion: removed %d of %d entries; stopped because %s; remaining source kept: %s%s%s",
+			len(r.Removed), r.Total, r.HaltReason, strings.Join(examples, "; "), more, stranded)
 	}
 	if len(r.Removed) == 0 {
 		return fmt.Sprintf("source retained: %d entries could not be verified at the destination: %s%s",
@@ -122,8 +163,10 @@ func (r deletionResult) Summary() string {
 		len(r.Removed), len(r.Retained), strings.Join(examples, "; "), more)
 }
 
-// verifiedDeleteHook lets tests act between phases. stage is "after-manifest",
-// "after-verify" or "before-unlink"; rel is the entry about to be removed.
+// verifiedDeleteHook lets tests act between phases. stage is one of
+// "after-manifest", "before-file-sync", "after-verify", "before-dir-sync",
+// "before-unlink", "before-quarantine", "after-quarantine" or
+// "before-restore"; rel names the entry.
 var verifiedDeleteHook func(stage, rel string)
 
 func callVerifiedDeleteHook(stage, rel string) {
@@ -131,6 +174,11 @@ func callVerifiedDeleteHook(stage, rel string) {
 		verifiedDeleteHook(stage, rel)
 	}
 }
+
+// allowSameFilesystemRoots lets tests use two temp directories on one
+// filesystem. In production the source and destination roots must be on
+// different devices, so a copy is never verified against itself.
+var allowSameFilesystemRoots = false
 
 // verifiedRemoveSource replaces the historical "destination exists, then
 // RemoveAll" behaviour. It never deletes anything it has not verified.
@@ -144,9 +192,15 @@ func verifiedRemoveSource(command *domain.Command, opts deletionOptions) (deleti
 	if err := validateSymlinkBoundary(paths.SrcRoot, paths.SrcPath); err != nil {
 		return result, err
 	}
-
-	if opts.PreTransfer == nil && !opts.HashAll {
+	if opts.PreTransfer == nil && !opts.NoSnapshot {
 		return result, fmt.Errorf("no pre-transfer source snapshot; refusing to delete %s", paths.SrcPath)
+	}
+	// A quarantine file (or anything under a quarantine-named path) is never
+	// an ordinary source item, even when selected directly.
+	if quarantineComponent(paths.Entry) != "" {
+		result.Leftovers = []string{paths.SrcPath}
+		result.Retained = append(result.Retained, retainedEntry{Path: paths.SrcPath, Reason: "selected item is an abandoned quarantine file (or inside one); it is never deleted as a source item"})
+		return result, nil
 	}
 
 	manifest, err := buildSourceManifest(paths.SrcRoot, paths.Entry)
@@ -156,9 +210,60 @@ func verifiedRemoveSource(command *domain.Command, opts deletionOptions) (deleti
 	result.Total = len(manifest)
 	callVerifiedDeleteHook("after-manifest", "")
 
-	// Phase 1: verify every entry before deleting anything.
-	dstCache := map[string]error{}
+	// An abandoned quarantine file means an earlier deletion of this item was
+	// interrupted. Never act on it automatically: fail closed.
+	leftovers, err := findQuarantineLeftovers(paths.SrcRoot, paths.Entry)
+	if err != nil {
+		return result, fmt.Errorf("unable to check for abandoned quarantine files: %w", err)
+	}
+	if len(leftovers) > 0 {
+		result.Leftovers = leftovers
+		for _, path := range leftovers {
+			result.Retained = append(result.Retained, retainedEntry{Path: path, Reason: "abandoned quarantine file from an interrupted deletion; nothing in this item was deleted"})
+		}
+		return result, nil
+	}
+
+	srcTree, err := openPinnedTree(paths.SrcRoot)
+	if err != nil {
+		return result, fmt.Errorf("unable to open source root: %w", err)
+	}
+	defer srcTree.close()
+	dstTree, err := openPinnedTree(paths.DstRoot)
+	if err != nil {
+		return result, fmt.Errorf("unable to open destination root: %w", err)
+	}
+	defer dstTree.close()
+	if srcTree.rootID.Dev == dstTree.rootID.Dev && !allowSameFilesystemRoots {
+		return result, fmt.Errorf("source %s and destination %s are on the same filesystem; refusing to verify a copy against itself", paths.SrcRoot, paths.DstRoot)
+	}
+	srcTree.expect = map[string]fileIdentity{}
 	for _, entry := range manifest {
+		if entry.Kind == manifestDir {
+			srcTree.expect[entry.Rel] = entry.ID
+		}
+	}
+
+	v := &contentVerifier{
+		src:       srcTree,
+		dst:       dstTree,
+		cancel:    opts.Cancel,
+		srcHashes: map[inodeVersion]string{},
+		dstIDs:    map[string]fileIdentity{},
+	}
+	cancelled := func() deletionResult {
+		result.Cancelled = true
+		result.Retained = append([]retainedEntry{{Path: paths.SrcPath, Reason: "verification stopped by the user; entire item retained"}}, result.Retained...)
+		return result
+	}
+
+	// Phase 1: verify every entry before deleting anything. Once an entry is
+	// retained the item cannot be deleted, so remaining files get the cheap
+	// metadata checks only (no further hashing I/O).
+	for _, entry := range manifest {
+		if v.cancelled() {
+			return cancelled(), nil
+		}
 		if entry.Kind == manifestFile && entry.ID.Nlink > 1 {
 			result.Hardlinked++
 		}
@@ -173,8 +278,11 @@ func verifiedRemoveSource(command *domain.Command, opts deletionOptions) (deleti
 				continue
 			}
 		}
-		reason, warnings := verifyManifestEntry(paths.SrcRoot, paths.DstRoot, entry, opts, dstCache)
+		reason, warnings := v.verifyEntry(entry, len(result.Retained) == 0)
 		result.Warnings = append(result.Warnings, warnings...)
+		if errors.Is(v.err, errVerificationCancelled) {
+			return cancelled(), nil
+		}
 		if reason != "" {
 			result.Retained = append(result.Retained, retainedEntry{Path: filepath.Join(paths.SrcRoot, entry.Rel), Reason: reason})
 		}
@@ -184,20 +292,36 @@ func verifiedRemoveSource(command *domain.Command, opts deletionOptions) (deleti
 	}
 	callVerifiedDeleteHook("after-verify", "")
 
-	// Phase 2: pre-delete revalidation of both sides, immediately before the
-	// first unlink. Any change (including a new entry, which changes its parent
-	// directory's mtime) means nothing is deleted.
+	// Destination directory entries must be durable before any source is
+	// removed: fsync every pinned destination directory that holds an item
+	// entry, deepest first, up to and including the destination root.
+	if err := v.syncDestinationDirs(manifest); err != nil {
+		if errors.Is(err, errVerificationCancelled) {
+			return cancelled(), nil
+		}
+		result.Retained = append(result.Retained, retainedEntry{Path: paths.SrcPath, Reason: err.Error()})
+		return result, nil
+	}
+
+	// Phase 2: pre-delete revalidation of both sides. Source entries and
+	// destination files/symlinks must match exactly (including ctime), and
+	// every pinned directory must still be linked under its name.
 	for _, entry := range manifest {
-		if reason := revalidateManifestEntry(paths.SrcRoot, paths.DstRoot, entry); reason != "" {
+		if reason := v.revalidate(entry); reason != "" {
 			result.Retained = append(result.Retained, retainedEntry{Path: filepath.Join(paths.SrcRoot, entry.Rel), Reason: reason})
 		}
 	}
 	if len(result.Retained) > 0 {
 		return result, nil
 	}
+	// Last point at which Stop retains the whole item. Once removal starts the
+	// (already verified) item is finished so it is not left split.
+	if v.cancelled() {
+		return cancelled(), nil
+	}
 
-	// Phase 3: delete files/symlinks with an exact identity check before each
-	// unlink, halting at the first change; then remove directories (rmdir only).
+	// Phase 3: remove files/symlinks via quarantine, halting at the first
+	// change; then remove directories (rmdir only).
 	nonDirs := make([]manifestEntry, 0, len(manifest))
 	dirs := make([]manifestEntry, 0)
 	for _, entry := range manifest {
@@ -207,10 +331,10 @@ func verifiedRemoveSource(command *domain.Command, opts deletionOptions) (deleti
 			nonDirs = append(nonDirs, entry)
 		}
 	}
-	// Names of the same inode inside the item (hardlinks) are handled as one
-	// unit: unlinking one name changes the inode's ctime, so ALL names are
-	// checked exactly (including ctime) before any of them is unlinked, then
-	// they are unlinked back-to-back. No relaxed comparison is ever used.
+	// Names of the same inode inside the item (hardlinks) are one unit: all
+	// names are checked exactly (including ctime) before any is renamed, all
+	// are quarantined and re-checked, then all are unlinked. On any mismatch
+	// every quarantined name is restored.
 	groups := map[[2]uint64][]int{}
 	for i, entry := range nonDirs {
 		if entry.Kind == manifestFile && entry.ID.Nlink > 1 {
@@ -219,13 +343,19 @@ func verifiedRemoveSource(command *domain.Command, opts deletionOptions) (deleti
 		}
 	}
 	removed := make([]bool, len(nonDirs))
+	stranded := map[int]string{}
 	halt := func(reason string) {
 		result.Halted = true
 		result.HaltReason = reason
 		for j, rest := range nonDirs {
-			if !removed[j] {
-				result.Retained = append(result.Retained, retainedEntry{Path: filepath.Join(paths.SrcRoot, rest.Rel), Reason: "not deleted: deletion halted"})
+			if removed[j] {
+				continue
 			}
+			if q, ok := stranded[j]; ok {
+				result.Retained = append(result.Retained, retainedEntry{Path: q, Reason: fmt.Sprintf("quarantined copy of %s could not be restored; kept for manual recovery, never deleted automatically", filepath.Join(paths.SrcRoot, rest.Rel))})
+				continue
+			}
+			result.Retained = append(result.Retained, retainedEntry{Path: filepath.Join(paths.SrcRoot, rest.Rel), Reason: "not deleted: deletion halted"})
 		}
 	}
 	for i, entry := range nonDirs {
@@ -238,54 +368,26 @@ func verifiedRemoveSource(command *domain.Command, opts deletionOptions) (deleti
 				unit = members
 			}
 		}
-		changed := ""
-		for _, idx := range unit {
-			member := nonDirs[idx]
-			memberPath := filepath.Join(paths.SrcRoot, member.Rel)
-			callVerifiedDeleteHook("before-unlink", member.Rel)
-			if reason := sourceIdentityChanged(memberPath, member); reason != "" {
-				changed = fmt.Sprintf("%s changed after verification (%s)", memberPath, reason)
-				break
-			}
-		}
-		if changed != "" {
-			halt(changed)
-			break
-		}
-		failed := ""
-		for _, idx := range unit {
-			memberPath := filepath.Join(paths.SrcRoot, nonDirs[idx].Rel)
-			if err := os.Remove(memberPath); err != nil {
-				failed = fmt.Sprintf("unable to remove %s: %s", memberPath, err)
-				break
-			}
-			removed[idx] = true
-			result.Removed = append(result.Removed, memberPath)
-		}
-		if failed != "" {
-			halt(failed)
+		if reason := removeUnit(v, nonDirs, unit, removed, stranded, &result); reason != "" {
+			halt(reason)
 			break
 		}
 	}
 
-	// Directories deepest first. A directory that cannot be removed because
-	// it is not empty holds content that appeared after the inventory (or was
-	// retained above); it is kept and reported, never removed recursively.
+	// Directories deepest first, by rmdir only. A directory that is not empty
+	// holds content that appeared after the inventory (or was retained); it is
+	// kept and reported, never removed recursively.
 	sort.SliceStable(dirs, func(i, j int) bool {
 		return strings.Count(dirs[i].Rel, string(filepath.Separator)) > strings.Count(dirs[j].Rel, string(filepath.Separator))
 	})
 	if !result.Halted {
 		for _, entry := range dirs {
 			srcPath := filepath.Join(paths.SrcRoot, entry.Rel)
-			if err := os.Remove(srcPath); err != nil {
-				if os.IsNotExist(err) {
+			if reason := removeDirectory(srcTree, entry); reason != "" {
+				if reason == "gone" {
 					continue
 				}
-				if isDirNotEmpty(err) {
-					result.Retained = append(result.Retained, retainedEntry{Path: srcPath, Reason: "directory not empty after deletion"})
-					continue
-				}
-				result.Retained = append(result.Retained, retainedEntry{Path: srcPath, Reason: "unable to remove directory: " + err.Error()})
+				result.Retained = append(result.Retained, retainedEntry{Path: srcPath, Reason: reason})
 				continue
 			}
 			result.Removed = append(result.Removed, srcPath)
@@ -294,10 +396,14 @@ func verifiedRemoveSource(command *domain.Command, opts deletionOptions) (deleti
 
 	// Anything still under the item that was not in the manifest appeared
 	// after the inventory and was never transferred: report it explicitly.
-	result.Retained = append(result.Retained, unexpectedRemainingEntries(paths.SrcRoot, paths.Entry, manifest)...)
+	skip := map[string]struct{}{}
+	for _, q := range result.Quarantined {
+		skip[q] = struct{}{}
+	}
+	result.Retained = append(result.Retained, unexpectedRemainingEntries(paths.SrcRoot, paths.Entry, manifest, skip)...)
 
 	if result.Complete() && opts.PruneParents {
-		pruned, err := pruneEmptyParents(paths.SrcRoot, paths.Entry)
+		pruned, err := pruneEmptyParentsPinned(srcTree, paths.Entry)
 		result.Pruned = pruned
 		if err != nil {
 			result.Warnings = append(result.Warnings, "unable to prune empty parent folders: "+err.Error())
@@ -305,6 +411,292 @@ func verifiedRemoveSource(command *domain.Command, opts deletionOptions) (deleti
 	}
 	return result, nil
 }
+
+type quarantinedName struct {
+	idx    int
+	parent *pinnedDir
+	name   string // original base name
+	qname  string // quarantine base name
+}
+
+// removeUnit removes one file/symlink or one hardlink group through
+// quarantine. It returns a halt reason, or "" when every member was removed.
+func removeUnit(v *contentVerifier, nonDirs []manifestEntry, unit []int, removed []bool, stranded map[int]string, result *deletionResult) string {
+	src := v.src
+	// Step 1: exact checks of every member, source and destination.
+	for _, idx := range unit {
+		member := nonDirs[idx]
+		memberPath := src.path(member.Rel)
+		callVerifiedDeleteHook("before-unlink", member.Rel)
+		if err := src.linked(filepath.Dir(member.Rel)); err != nil {
+			return fmt.Sprintf("source folder of %s changed after verification (%s)", memberPath, err)
+		}
+		if reason := v.sourceChanged(member); reason != "" {
+			return fmt.Sprintf("%s changed after verification (%s)", memberPath, reason)
+		}
+		if reason := v.destinationChanged(member); reason != "" {
+			return fmt.Sprintf("destination of %s changed after verification (%s)", memberPath, reason)
+		}
+	}
+
+	// Step 2: quarantine every member (no-overwrite rename, same directory).
+	quarantined := make([]quarantinedName, 0, len(unit))
+	for _, idx := range unit {
+		member := nonDirs[idx]
+		parent, err := src.dir(filepath.Dir(member.Rel))
+		if err != nil {
+			return restoreQuarantined(src, quarantined, stranded, result, fmt.Sprintf("unable to quarantine %s: %s", src.path(member.Rel), err))
+		}
+		name := filepath.Base(member.Rel)
+		qname, err := quarantineName(name)
+		if err != nil {
+			return restoreQuarantined(src, quarantined, stranded, result, err.Error())
+		}
+		callVerifiedDeleteHook("before-quarantine", member.Rel)
+		if err := renameNoReplace(parent.fd, name, qname); err != nil {
+			return restoreQuarantined(src, quarantined, stranded, result, fmt.Sprintf("unable to quarantine %s: %s", src.path(member.Rel), err))
+		}
+		quarantined = append(quarantined, quarantinedName{idx: idx, parent: parent, name: name, qname: qname})
+		callVerifiedDeleteHook("after-quarantine", member.Rel)
+	}
+
+	// Step 3: the quarantined objects must be exactly the verified ones. Our
+	// rename changed ctime, so ctime is not compared here (see file comment).
+	for _, q := range quarantined {
+		member := nonDirs[q.idx]
+		id, err := src.statIn(q.parent, q.qname, filepath.Join(filepath.Dir(member.Rel), q.qname))
+		if err != nil || !sameObjectIgnoringCtime(member.ID, id) {
+			return restoreQuarantined(src, quarantined, stranded, result,
+				fmt.Sprintf("%s was replaced or modified just before deletion; restored and not deleted", src.path(member.Rel)))
+		}
+		if member.Kind == manifestSymlink {
+			link, err := src.readlinkIn(q.parent, q.qname)
+			if err != nil || link != member.Link {
+				return restoreQuarantined(src, quarantined, stranded, result,
+					fmt.Sprintf("%s was replaced just before deletion; restored and not deleted", src.path(member.Rel)))
+			}
+		}
+	}
+	// Every corresponding destination (all members of a hardlink group) must
+	// still be exactly the verified copy before ANY quarantined name is
+	// unlinked; otherwise everything is restored.
+	for _, q := range quarantined {
+		member := nonDirs[q.idx]
+		if reason := v.destinationChanged(member); reason != "" {
+			return restoreQuarantined(src, quarantined, stranded, result,
+				fmt.Sprintf("destination of %s changed after quarantine (%s); source restored and not deleted", src.path(member.Rel), reason))
+		}
+	}
+	for n, q := range quarantined {
+		// Re-check immediately before each unlink: if the destination is lost
+		// part-way, stop and restore the names not yet unlinked.
+		if reason := v.destinationChanged(nonDirs[q.idx]); reason != "" {
+			return restoreQuarantined(src, quarantined[n:], stranded, result,
+				fmt.Sprintf("destination of %s changed during deletion (%s); remaining source restored and not deleted", src.path(nonDirs[q.idx].Rel), reason))
+		}
+		if err := unix.Unlinkat(q.parent.fd, q.qname, 0); err != nil {
+			return restoreQuarantined(src, quarantined[n:], stranded, result,
+				fmt.Sprintf("unable to remove %s: %s", src.path(nonDirs[q.idx].Rel), err))
+		}
+		removed[q.idx] = true
+		result.Removed = append(result.Removed, src.path(nonDirs[q.idx].Rel))
+	}
+	return ""
+}
+
+// restoreQuarantined renames quarantined names back (no-overwrite, newest
+// first). A name that cannot be restored stays under its quarantine name and
+// is reported with its exact path; it is never deleted.
+func restoreQuarantined(src *pinnedTree, quarantined []quarantinedName, stranded map[int]string, result *deletionResult, reason string) string {
+	for i := len(quarantined) - 1; i >= 0; i-- {
+		q := quarantined[i]
+		callVerifiedDeleteHook("before-restore", filepath.Join(q.parent.rel, q.name))
+		if err := renameNoReplaceHook(q.parent.fd, q.qname, q.name); err != nil {
+			qpath := strandedLocation(src, q)
+			stranded[q.idx] = qpath
+			result.Quarantined = append(result.Quarantined, qpath)
+			result.Warnings = append(result.Warnings, fmt.Sprintf("quarantined copy %s could not be restored to its original name %q: %s", qpath, q.name, err))
+		}
+	}
+	return reason
+}
+
+// strandedLocation describes where an unrestored quarantine file is now. The
+// folder is resolved through its pinned descriptor; if its current path
+// cannot be confirmed, that is said explicitly instead of naming a path that
+// may be wrong. Identity details are included for manual recovery.
+func strandedLocation(src *pinnedTree, q quarantinedName) string {
+	identity := ""
+	if id, err := src.statIn(q.parent, q.qname, filepath.Join(q.parent.rel, q.qname)); err == nil {
+		identity = fmt.Sprintf("device %d inode %d, %d bytes", id.Dev, id.Ino, id.Size)
+	}
+	if dir, ok := src.currentPath(q.parent); ok {
+		return filepath.Join(dir, q.qname)
+	}
+	return fmt.Sprintf("location could not be determined (its folder was moved or removed): quarantine name %q, originally in %s, %s",
+		q.qname, src.path(q.parent.rel), identity)
+}
+
+// renameRestoreHook lets tests make the restore rename fail. Tests only.
+var renameRestoreHook func(from, to string) error
+
+func renameNoReplaceHook(dirfd int, from, to string) error {
+	if renameRestoreHook != nil {
+		if err := renameRestoreHook(from, to); err != nil {
+			return err
+		}
+	}
+	return renameNoReplace(dirfd, from, to)
+}
+
+// removeDirectory removes one inventory directory with rmdir semantics only.
+// It returns "" when removed, "gone" when already absent, or a reason.
+func removeDirectory(src *pinnedTree, entry manifestEntry) string {
+	parentRel := filepath.Dir(entry.Rel)
+	if err := src.linked(parentRel); err != nil {
+		return "parent folder changed: " + err.Error()
+	}
+	parent, err := src.dir(parentRel)
+	if err != nil {
+		return "unable to open parent folder: " + err.Error()
+	}
+	id, err := src.statAt(entry.Rel)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "gone"
+		}
+		return "unable to inspect directory: " + err.Error()
+	}
+	if !id.Mode.IsDir() || id.Dev != entry.ID.Dev || id.Ino != entry.ID.Ino {
+		return "directory was replaced after verification"
+	}
+	if err := unix.Unlinkat(parent.fd, filepath.Base(entry.Rel), unix.AT_REMOVEDIR); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return "gone"
+		}
+		if isDirNotEmpty(err) {
+			return "directory not empty after deletion"
+		}
+		return "unable to remove directory: " + err.Error()
+	}
+	return ""
+}
+
+// pruneEmptyParentsPinned removes now-empty parent folders of a Gather item
+// (rmdir only, via pinned descriptors). It preserves the historical limits:
+// user-share roots and their top-level children are never pruned.
+func pruneEmptyParentsPinned(src *pinnedTree, entry string) ([]string, error) {
+	pruned := make([]string, 0)
+	parentEntry := filepath.Dir(filepath.Clean(entry))
+	for rel := parentEntry; rel != "." && strings.Contains(rel, string(filepath.Separator)); rel = filepath.Dir(rel) {
+		if err := src.linked(rel); err != nil {
+			return pruned, err
+		}
+		parent, err := src.dir(filepath.Dir(rel))
+		if err != nil {
+			return pruned, err
+		}
+		err = unix.Unlinkat(parent.fd, filepath.Base(rel), unix.AT_REMOVEDIR)
+		switch {
+		case err == nil:
+			pruned = append(pruned, src.path(rel))
+		case errors.Is(err, unix.ENOENT):
+		case errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM):
+			return pruned, err
+		default:
+			// Non-empty directories stop pruning. This is expected and safe.
+			return pruned, nil
+		}
+	}
+	return pruned, nil
+}
+
+func sameObjectIgnoringCtime(a, b fileIdentity) bool {
+	return a.Dev == b.Dev && a.Ino == b.Ino && a.Size == b.Size &&
+		a.MtimeNs == b.MtimeNs && a.Nlink == b.Nlink && a.Mode.Type() == b.Mode.Type()
+}
+
+// ---------- quarantine names and leftovers ----------
+
+const quarantinePrefix = ".unbalance-delete-"
+
+// quarantineName returns ".unbalance-delete-<16 hex>-<name>", truncating the
+// original name so the result fits in one path component.
+func quarantineName(name string) (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("unable to generate quarantine name: %w", err)
+	}
+	q := quarantinePrefix + hex.EncodeToString(b[:]) + "-" + name
+	if len(q) > 255 {
+		q = q[:255]
+	}
+	return q, nil
+}
+
+func isQuarantineName(name string) bool {
+	return strings.HasPrefix(name, quarantinePrefix)
+}
+
+// quarantineComponent returns the first quarantine-named component of a
+// relative entry path, or "".
+func quarantineComponent(entry string) string {
+	for _, part := range strings.Split(filepath.Clean(entry), string(filepath.Separator)) {
+		if isQuarantineName(part) {
+			return part
+		}
+	}
+	return ""
+}
+
+// quarantineOriginal returns the (possibly truncated) original name embedded
+// in a quarantine name.
+func quarantineOriginal(name string) string {
+	rest := strings.TrimPrefix(name, quarantinePrefix)
+	if i := strings.IndexByte(rest, '-'); i >= 0 {
+		return rest[i+1:]
+	}
+	return ""
+}
+
+// findQuarantineLeftovers lists abandoned quarantine files relevant to an
+// item: any inside the item, plus any in the item's parent folder whose
+// embedded name is the item's own name (single-file items are quarantined
+// beside themselves). It is read-only.
+func findQuarantineLeftovers(srcRoot, entry string) ([]string, error) {
+	found := make([]string, 0)
+	item := filepath.Join(srcRoot, entry)
+	base := filepath.Base(entry)
+	parent := filepath.Dir(item)
+	children, err := os.ReadDir(parent)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	for _, child := range children {
+		if isQuarantineName(child.Name()) {
+			orig := quarantineOriginal(child.Name())
+			if orig != "" && strings.HasPrefix(base, orig) {
+				found = append(found, filepath.Join(parent, child.Name()))
+			}
+		}
+	}
+	fi, err := os.Lstat(item)
+	if err != nil || !fi.IsDir() {
+		return found, nil
+	}
+	err = filepath.WalkDir(item, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if isQuarantineName(d.Name()) {
+			found = append(found, path)
+		}
+		return nil
+	})
+	return found, err
+}
+
+// ---------- inventory ----------
 
 func buildSourceManifest(srcRoot, entry string) ([]manifestEntry, error) {
 	root := filepath.Join(srcRoot, entry)
@@ -351,8 +743,8 @@ func buildSourceManifest(srcRoot, entry string) ([]manifestEntry, error) {
 }
 
 // destinationPathSafe checks that the destination entry's parent directory
-// resolves inside the destination root (symlinked parents cannot redirect
-// the comparison elsewhere). Results are cached per directory.
+// resolves inside the destination root. It is used by the read-only
+// preflight; verification itself uses pinned descriptors.
 func destinationPathSafe(dstRoot, dstPath string, cache map[string]error) error {
 	dir := filepath.Dir(dstPath)
 	if err, ok := cache[dir]; ok {
@@ -370,174 +762,7 @@ func destinationPathSafe(dstRoot, dstPath string, cache map[string]error) error 
 	return err
 }
 
-func verifyManifestEntry(srcRoot, dstRoot string, entry manifestEntry, opts deletionOptions, dstCache map[string]error) (string, []string) {
-	srcPath := filepath.Join(srcRoot, entry.Rel)
-	dstPath := filepath.Join(dstRoot, entry.Rel)
-	warnings := make([]string, 0)
-
-	if entry.Kind == manifestSpecial {
-		return "special file is never deleted", warnings
-	}
-	if err := destinationPathSafe(dstRoot, dstPath, dstCache); err != nil {
-		if os.IsNotExist(err) {
-			return "missing at destination", warnings
-		}
-		return "destination path unsafe: " + err.Error(), warnings
-	}
-	dfi, err := os.Lstat(dstPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return "missing at destination", warnings
-		}
-		return "unable to inspect destination: " + err.Error(), warnings
-	}
-	dstID, err := identityOf(dfi)
-	if err != nil {
-		return "unable to inspect destination: " + err.Error(), warnings
-	}
-
-	switch entry.Kind {
-	case manifestDir:
-		if !dfi.IsDir() {
-			return "destination is not a directory", warnings
-		}
-	case manifestSymlink:
-		if dfi.Mode()&os.ModeSymlink == 0 {
-			return "destination is not a symlink", warnings
-		}
-		link, err := os.Readlink(dstPath)
-		if err != nil {
-			return "unable to read destination symlink: " + err.Error(), warnings
-		}
-		if link != entry.Link {
-			return fmt.Sprintf("symlink target differs (%q vs %q)", entry.Link, link), warnings
-		}
-		return "", warnings
-	case manifestFile:
-		if !dfi.Mode().IsRegular() {
-			return "destination is not a regular file", warnings
-		}
-		if dfi.Size() != entry.ID.Size {
-			return fmt.Sprintf("size differs (%d vs %d)", entry.ID.Size, dfi.Size()), warnings
-		}
-		if dfi.ModTime().Unix() != entry.ID.MtimeNs/1_000_000_000 {
-			return "modification time differs", warnings
-		}
-		_, hashThis := opts.HashRel[entry.Rel]
-		if opts.HashAll || hashThis {
-			if reason := compareContentHash(srcPath, dstPath, entry); reason != "" {
-				return reason, warnings
-			}
-		}
-	}
-
-	// Content-bearing metadata: xattrs (including POSIX ACLs) must match.
-	dstXattrs, err := readXattrs(dstPath)
-	if err != nil {
-		return "unable to read destination extended attributes: " + err.Error(), warnings
-	}
-	if diffs := missingOrDifferentXattrs(entry.Xattrs, dstXattrs); len(diffs) > 0 {
-		return "extended attributes/ACLs differ: " + strings.Join(diffs, ", "), warnings
-	}
-
-	// Ownership and permission bits: warnings only.
-	if entry.ID.Mode.Perm() != dstID.Mode.Perm() {
-		warnings = append(warnings, fmt.Sprintf("%s: permissions differ (%s vs %s)", dstPath, entry.ID.Mode.Perm(), dstID.Mode.Perm()))
-	}
-	if entry.ID.Uid != dstID.Uid || entry.ID.Gid != dstID.Gid {
-		warnings = append(warnings, fmt.Sprintf("%s: owner differs (%d:%d vs %d:%d)", dstPath, entry.ID.Uid, entry.ID.Gid, dstID.Uid, dstID.Gid))
-	}
-	return "", warnings
-}
-
-// compareContentHash hashes both files and re-checks the source identity
-// afterwards so a change during hashing cannot be mistaken for a match.
-func compareContentHash(srcPath, dstPath string, entry manifestEntry) string {
-	srcSum, err := sha256File(srcPath)
-	if err != nil {
-		return "unable to hash source: " + err.Error()
-	}
-	dstSum, err := sha256File(dstPath)
-	if err != nil {
-		return "unable to hash destination: " + err.Error()
-	}
-	if reason := sourceIdentityChanged(srcPath, entry); reason != "" {
-		return "changed while hashing (" + reason + ")"
-	}
-	if srcSum != dstSum {
-		return "content differs from destination (SHA-256)"
-	}
-	return ""
-}
-
-var sha256FileHook func(path string) (string, error)
-
-func sha256File(path string) (string, error) {
-	if sha256FileHook != nil {
-		return sha256FileHook(path)
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("%x", h.Sum(nil)), nil
-}
-
-// sourceIdentityChanged compares the current source entry with its manifest
-// record exactly (device, inode, type, size, mtime and ctime).
-func sourceIdentityChanged(srcPath string, entry manifestEntry) string {
-	fi, err := os.Lstat(srcPath)
-	if err != nil {
-		return "no longer inspectable: " + err.Error()
-	}
-	id, err := identityOf(fi)
-	if err != nil {
-		return "no longer inspectable: " + err.Error()
-	}
-	if !entry.ID.sameObjectUnchanged(id) {
-		return "identity, size or timestamps changed"
-	}
-	if entry.Kind == manifestSymlink {
-		link, err := os.Readlink(srcPath)
-		if err != nil || link != entry.Link {
-			return "symlink target changed"
-		}
-	}
-	return ""
-}
-
-func revalidateManifestEntry(srcRoot, dstRoot string, entry manifestEntry) string {
-	srcPath := filepath.Join(srcRoot, entry.Rel)
-	if reason := sourceIdentityChanged(srcPath, entry); reason != "" {
-		return "source changed before deletion: " + reason
-	}
-	dfi, err := os.Lstat(filepath.Join(dstRoot, entry.Rel))
-	if err != nil {
-		return "destination changed before deletion: " + err.Error()
-	}
-	switch entry.Kind {
-	case manifestDir:
-		if !dfi.IsDir() {
-			return "destination changed before deletion: no longer a directory"
-		}
-	case manifestSymlink:
-		if dfi.Mode()&os.ModeSymlink == 0 {
-			return "destination changed before deletion: no longer a symlink"
-		}
-	case manifestFile:
-		if !dfi.Mode().IsRegular() || dfi.Size() != entry.ID.Size || dfi.ModTime().Unix() != entry.ID.MtimeNs/1_000_000_000 {
-			return "destination changed before deletion"
-		}
-	}
-	return ""
-}
-
-func unexpectedRemainingEntries(srcRoot, entry string, manifest []manifestEntry) []retainedEntry {
+func unexpectedRemainingEntries(srcRoot, entry string, manifest []manifestEntry, skip map[string]struct{}) []retainedEntry {
 	known := make(map[string]struct{}, len(manifest))
 	for _, m := range manifest {
 		known[m.Rel] = struct{}{}
@@ -546,6 +771,9 @@ func unexpectedRemainingEntries(srcRoot, entry string, manifest []manifestEntry)
 	root := filepath.Join(srcRoot, entry)
 	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
+			return nil
+		}
+		if _, ok := skip[path]; ok {
 			return nil
 		}
 		rel, err := filepath.Rel(srcRoot, path)
@@ -561,5 +789,5 @@ func unexpectedRemainingEntries(srcRoot, entry string, manifest []manifestEntry)
 }
 
 func isDirNotEmpty(err error) bool {
-	return errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST)
+	return errors.Is(err, unix.ENOTEMPTY) || errors.Is(err, unix.EEXIST)
 }
