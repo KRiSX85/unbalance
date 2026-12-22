@@ -16,9 +16,10 @@ import (
 var Version string
 
 var cli struct {
-	Port    string `name:"port" default:"7090" help:"port to listen on"`
-	LogsDir string `name:"logs-dir" env:"UNBALANCED_LOGS_DIR" default:"/var/log" help:"directory to store logs"`
-	DataDir string `name:"data-dir" env:"UNBALANCED_DATA_DIR" default:"" help:"directory for mutable state (env, history, sessions); defaults to the official plugin path"`
+	Port          string `name:"port" default:"7090" help:"port to listen on"`
+	LogsDir       string `name:"logs-dir" env:"UNBALANCED_LOGS_DIR" default:"/var/log" help:"directory to store logs"`
+	DataDir       string `name:"data-dir" env:"UNBALANCED_DATA_DIR" default:"" help:"directory for mutable state (env, history, sessions, setup code); defaults to the official plugin path"`
+	SetupCodeFile string `name:"setup-code-file" default:"" help:"file that holds the one-time code needed to set the first password; defaults to /var/run/unbalanced/setup-code, or to setup-code inside a custom --data-dir"`
 
 	// Config vars. Kong may initialize these from process environment or
 	// defaults (DRY_RUN defaults to true). After path resolution, data-dir
@@ -34,7 +35,7 @@ var cli struct {
 	LogLines       int      `env:"LOG_LINES" default:"100" help:"number of log lines shown in the web ui logs page"`
 	SpeedWindow    string   `env:"SPEED_WINDOW" default:"90s" help:"time window used to calculate recent transfer speed"`
 	TvLibraryPath  string   `env:"TV_LIBRARY_PATH" default:"data/media/tv" help:"TV library path relative to /mnt/user used by Auto Gather"`
-	AuthEnabled    bool     `env:"AUTH_ENABLED" default:"false" help:"require login before using the web ui"`
+	AuthEnabled    bool     `env:"AUTH_ENABLED" default:"true" help:"require login before using the web ui"`
 	AuthUsername   string   `env:"AUTH_USERNAME" default:"admin" help:"admin username used to log into the web ui"`
 	AuthPassword   string   `env:"AUTH_PASSWORD_HASH" default:"" help:"stored admin password hash (Argon2id for new passwords; bcrypt remains supported for migration)"`
 
@@ -51,6 +52,7 @@ func main() {
 			EmptyDataDirExplicit: domain.EmptyDataDirExplicit(os.Args, os.Environ()),
 			EmptyLogsDirExplicit: domain.EmptyLogsDirExplicit(os.Args, os.Environ()),
 			CustomLogsDir:        domain.LogsDirProvided(os.Args, os.Environ()),
+			SetupCodeFile:        cli.SetupCodeFile,
 		},
 	)
 	if err != nil {
@@ -111,22 +113,24 @@ func main() {
 	}
 	log.Printf("cli: port=%s logsDir=%s dataDir=%s dryRun=%v authEnabled=%v authUsername=%s tvLibraryPath=%s",
 		cli.Port, cli.LogsDir, dataDirLog, cli.DryRun, cli.AuthEnabled, cli.AuthUsername, cli.TvLibraryPath)
-	log.Printf("runtime: port=%s dataDir=%s envFile=%s historyFile=%s sessionsFile=%s logFile=%s",
+	log.Printf("runtime: port=%s dataDir=%s envFile=%s historyFile=%s sessionsFile=%s setupCodeFile=%s logFile=%s",
 		cli.Port,
 		paths.DataDir,
 		paths.EnvFile,
 		paths.HistoryFile,
 		paths.SessionsFile,
+		paths.SetupCodeFile,
 		paths.LogFile,
 	)
 
 	err = kctx.Run(&domain.Context{
-		Port:    cli.Port,
-		LogsDir: paths.LogsDir,
-		DataDir: paths.DataDir,
-		Paths:   paths,
-		Config:  config,
-		Hub:     pubsub.New(23),
+		Port:          cli.Port,
+		LogsDir:       paths.LogsDir,
+		DataDir:       paths.DataDir,
+		Paths:         paths,
+		SetupCodeFile: paths.SetupCodeFile,
+		Config:        config,
+		Hub:           pubsub.New(23),
 	})
 	kctx.FatalIfErrorf(err)
 }

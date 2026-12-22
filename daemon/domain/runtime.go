@@ -19,6 +19,8 @@ var (
 var (
 	isolationOfficialDataDir = common.DefaultDataDir
 	isolationOfficialLogsDir = common.DefaultLogsDir
+
+	isolationOfficialSetupCodeFile = common.DefaultSetupCodeFile
 )
 
 // RuntimePaths holds all mutable on-disk locations for one unbalanced process.
@@ -31,6 +33,8 @@ type RuntimePaths struct {
 	HistoryFile  string
 	SessionsFile string
 	LogFile      string
+	// SetupCodeFile holds the one-time code that authorizes the first password.
+	SetupCodeFile string
 }
 
 // ResolveRuntimeOptions controls empty-value rejection and custom-path isolation.
@@ -40,6 +44,9 @@ type ResolveRuntimeOptions struct {
 	// CustomLogsDir is true when --logs-dir or UNBALANCED_LOGS_DIR was supplied
 	// (Kong always fills its default, so presence must be detected separately).
 	CustomLogsDir bool
+	// SetupCodeFile is --setup-code-file. Empty means the official path, or
+	// setup-code inside a custom data directory.
+	SetupCodeFile string
 }
 
 // ResolveRuntimePaths builds mutable runtime paths.
@@ -118,6 +125,11 @@ func ResolveRuntimePaths(dataDirValue, logsDirValue string, opts ResolveRuntimeO
 		logsDir = resolvedLogs
 	}
 
+	setupCodeFile, err := resolveSetupCodeFile(strings.TrimSpace(opts.SetupCodeFile), dataDir, customData)
+	if err != nil {
+		return RuntimePaths{}, err
+	}
+
 	paths := RuntimePaths{
 		DataDir:      dataDir,
 		LogsDir:      logsDir,
@@ -125,6 +137,8 @@ func ResolveRuntimePaths(dataDirValue, logsDirValue string, opts ResolveRuntimeO
 		HistoryFile:  filepath.Join(dataDir, common.HistoryFilename),
 		SessionsFile: filepath.Join(dataDir, common.SessionFilename),
 		LogFile:      filepath.Join(logsDir, common.LogFilename),
+
+		SetupCodeFile: setupCodeFile,
 	}
 
 	if err := rejectMutablePathCollisions(paths); err != nil {
@@ -134,8 +148,45 @@ func ResolveRuntimePaths(dataDirValue, logsDirValue string, opts ResolveRuntimeO
 	return paths, nil
 }
 
+// resolveSetupCodeFile keeps a process with a custom data directory away from
+// the official instance: its code lives in its own data directory, and an
+// explicit path may not reach the official code file or data directory. The
+// daemon removes this file at start, so sharing it would delete or replace the
+// official instance's code.
+func resolveSetupCodeFile(explicit, dataDir string, customData bool) (string, error) {
+	if explicit == "" {
+		if customData {
+			return filepath.Join(dataDir, common.SetupCodeFilename), nil
+		}
+		return isolationOfficialSetupCodeFile, nil
+	}
+	resolved, err := resolvePathExisting(explicit)
+	if err != nil {
+		return "", fmt.Errorf("setup code file %s: %w", explicit, err)
+	}
+	if !customData {
+		return resolved, nil
+	}
+	official, err := resolvePathExisting(isolationOfficialSetupCodeFile)
+	if err != nil {
+		official = filepath.Clean(isolationOfficialSetupCodeFile)
+	}
+	officialData, err := resolvePathExisting(isolationOfficialDataDir)
+	if err != nil {
+		officialData = filepath.Clean(isolationOfficialDataDir)
+	}
+	if resolved == official || sameOrBeneath(resolved, officialData) {
+		return "", fmt.Errorf(
+			"setup code file %s resolves to %s which belongs to the official instance; choose a different --setup-code-file",
+			explicit, resolved,
+		)
+	}
+	return resolved, nil
+}
+
 func rejectMutablePathCollisions(paths RuntimePaths) error {
-	files := []string{paths.EnvFile, paths.HistoryFile, paths.SessionsFile, paths.LogFile}
+	files := []string{paths.EnvFile, paths.HistoryFile, paths.SessionsFile, paths.LogFile,
+		filepath.Join(paths.DataDir, common.ScheduleFilename), paths.SetupCodeFile}
 	seen := make(map[string]string, len(files))
 	for _, f := range files {
 		key := filepath.Clean(f)

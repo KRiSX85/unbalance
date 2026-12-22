@@ -54,15 +54,24 @@ type Server struct {
 	sessionMu     sync.Mutex
 	limiter       map[string]loginAttempt
 	limiterMu     sync.Mutex
+
+	// setupMu guards the setup code and serializes password setup.
+	setupMu       sync.Mutex
+	setupCode     string
+	setupFailures int
+
+	// savePasswordHash stores a new password hash in the plugin's settings.
+	savePasswordHash func(hash string) error
 }
 
 func Create(ctx *domain.Context, core *core.Core) *Server {
 	return &Server{
-		ctx:           ctx,
-		core:          core,
-		broadcastChan: ctx.Hub.Sub("socket:broadcast"),
-		sessions:      newSessionStore(),
-		limiter:       newLoginLimiter(),
+		ctx:              ctx,
+		core:             core,
+		broadcastChan:    ctx.Hub.Sub("socket:broadcast"),
+		sessions:         newSessionStore(),
+		limiter:          newLoginLimiter(),
+		savePasswordHash: core.SetAuth,
 	}
 }
 
@@ -71,19 +80,42 @@ func (s *Server) Start() error {
 		logger.Yellow("unable to load auth sessions: %s", err)
 	}
 
-	s.engine = echo.New()
+	s.prepareSetupCode()
 
-	s.engine.HideBanner = true
+	s.engine = s.routes()
 
-	s.engine.Use(middleware.Recover())
-	s.engine.Use(middleware.CORS())
-	s.engine.Use(middleware.GzipWithConfig(middleware.GzipConfig{
+	port := fmt.Sprintf(":%s", s.ctx.Port)
+	go func() {
+		err := s.engine.Start(port)
+		if err != nil {
+			logger.Red("unable to start http server: %s", err)
+			os.Exit(1)
+		}
+	}()
+
+	go s.onBroadcast()
+	go s.pruneSessions()
+
+	logger.Blue("started service server (listening http on %s) ...", port)
+
+	return nil
+}
+
+// routes builds the HTTP handler: the embedded page, the websocket and the
+// API. The page and the API share an origin, so no CORS headers are sent.
+func (s *Server) routes() *echo.Echo {
+	e := echo.New()
+
+	e.HideBanner = true
+
+	e.Use(middleware.Recover())
+	e.Use(middleware.GzipWithConfig(middleware.GzipConfig{
 		Skipper: skipGzipForWebsocket,
 	}))
-	// s.engine.Use(middleware.Logger())
+	// e.Use(middleware.Logger())
 
 	// serves index.html and favicon related assets on the root path (coming from public folder, built into dist folder)
-	s.engine.Use(middleware.StaticWithConfig(middleware.StaticConfig{
+	e.Use(middleware.StaticWithConfig(middleware.StaticConfig{
 		Root:       "dist",       // This is the path to your SPA build folder, the folder that is created from running "npm build"
 		Index:      "index.html", // This is the default html page for your SPA
 		Browse:     false,
@@ -92,17 +124,17 @@ func (s *Server) Start() error {
 		Skipper:    skipStaticForAPIAndWebsocket,
 	}))
 
-	s.engine.GET("/assets/*", echo.WrapHandler(assetsHandler(web.Dist)))
+	e.GET("/assets/*", echo.WrapHandler(assetsHandler(web.Dist)))
 
-	s.engine.GET("/ws", s.wsHandler)
+	e.GET("/ws", s.wsHandler)
 
-	api := s.engine.Group(common.APIEndpoint)
+	api := e.Group(common.APIEndpoint)
 	api.GET("/auth/status", s.authStatus)
 	api.POST("/auth/login", s.login)
 	api.POST("/auth/setup", s.setup)
 	api.POST("/auth/logout", s.logout, s.requireAuth, s.requireCSRF)
 
-	protected := s.engine.Group(common.APIEndpoint, s.requireAuth)
+	protected := e.Group(common.APIEndpoint, s.requireAuth)
 	protected.GET("/config", s.getConfig)
 	protected.GET("/state", s.getState)
 	protected.GET("/storage", s.getStorage)
@@ -142,21 +174,7 @@ func (s *Server) Start() error {
 	protected.PUT("/config/logLines", s.setLogLines, s.requireCSRF)
 	protected.PUT("/config/tvLibraryPath", s.setTvLibraryPath, s.requireCSRF)
 
-	port := fmt.Sprintf(":%s", s.ctx.Port)
-	go func() {
-		err := s.engine.Start(port)
-		if err != nil {
-			logger.Red("unable to start http server: %s", err)
-			os.Exit(1)
-		}
-	}()
-
-	go s.onBroadcast()
-	go s.pruneSessions()
-
-	logger.Blue("started service server (listening http on %s) ...", port)
-
-	return nil
+	return e
 }
 
 func assetsHandler(content embed.FS) http.Handler {

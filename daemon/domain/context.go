@@ -9,5 +9,8 @@ type Context struct {
 	LogsDir string
 	DataDir string
 	Paths   RuntimePaths
-	Hub     *pubsub.PubSub
+	// SetupCodeFile is where the daemon writes the one-time code that
+	// authorizes setting the first password.
+	SetupCodeFile string
+	Hub           *pubsub.PubSub
 }
