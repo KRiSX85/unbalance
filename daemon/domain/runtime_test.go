@@ -300,3 +300,78 @@ func TestCustomPathsDoNotSilentlyFallBack(t *testing.T) {
 		t.Fatalf("log not under custom logs dir")
 	}
 }
+
+// useOfficialPaths replaces the official locations with a temp layout.
+func useOfficialPaths(t *testing.T) (dataDir, setupCode string) {
+	t.Helper()
+	root := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
+	dataDir, setupCode = filepath.Join(root, "boot"), filepath.Join(root, "run", "setup-code")
+	for _, dir := range []string{dataDir, filepath.Dir(setupCode)} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prevData, prevCode := isolationOfficialDataDir, isolationOfficialSetupCodeFile
+	isolationOfficialDataDir, isolationOfficialSetupCodeFile = dataDir, setupCode
+	t.Cleanup(func() { isolationOfficialDataDir, isolationOfficialSetupCodeFile = prevData, prevCode })
+	return dataDir, setupCode
+}
+
+func TestSetupCodeFileFollowsDataDir(t *testing.T) {
+	official, err := ResolveRuntimePaths("", "", ResolveRuntimeOptions{})
+	if err != nil || official.SetupCodeFile != "/var/run/unbalanced/setup-code" {
+		t.Fatalf("official instance uses the path the settings page reads: %q %v", official.SetupCodeFile, err)
+	}
+
+	custom, err := ResolveRuntimePaths(filepath.Join(t.TempDir(), "data"), "", ResolveRuntimeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if custom.SetupCodeFile != filepath.Join(custom.DataDir, "setup-code") {
+		t.Fatalf("a custom data directory keeps its own code: %q", custom.SetupCodeFile)
+	}
+}
+
+func TestExplicitSetupCodeFileCannotReachOfficialInstance(t *testing.T) {
+	officialData, officialCode := useOfficialPaths(t)
+	link := filepath.Join(t.TempDir(), "code-link")
+	if err := os.Symlink(officialCode, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(officialCode, []byte("KEEP-THIS"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, path := range map[string]string{
+		"official code file":      officialCode,
+		"symlink to it":           link,
+		"official settings":       filepath.Join(officialData, "unbalanced.env"),
+		"inside official data":    filepath.Join(officialData, "new", "setup-code"),
+		"path with parent dir ..": filepath.Join(officialData, "x") + "/../unbalanced.env",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := ResolveRuntimePaths(filepath.Join(t.TempDir(), "data"), "", ResolveRuntimeOptions{SetupCodeFile: path})
+			if err == nil || !strings.Contains(err.Error(), "official instance") {
+				t.Fatalf("must be refused: %v", err)
+			}
+		})
+	}
+
+	separate := filepath.Join(t.TempDir(), "my-code")
+	paths, err := ResolveRuntimePaths(filepath.Join(t.TempDir(), "data"), "", ResolveRuntimeOptions{SetupCodeFile: separate})
+	if err != nil || filepath.Base(paths.SetupCodeFile) != "my-code" {
+		t.Fatalf("a separate explicit path is allowed: %q %v", paths.SetupCodeFile, err)
+	}
+}
+
+func TestSetupCodeFileCannotReplaceOwnState(t *testing.T) {
+	data := t.TempDir()
+	for _, name := range []string{"unbalanced.env", "unbalanced.hist", "unbalanced.sessions", "autogather_schedule.json"} {
+		_, err := ResolveRuntimePaths(data, "", ResolveRuntimeOptions{SetupCodeFile: filepath.Join(data, name)})
+		if err == nil || !strings.Contains(err.Error(), "collision") {
+			t.Fatalf("%s must not double as the setup code file: %v", name, err)
+		}
+	}
+}

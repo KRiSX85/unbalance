@@ -5,6 +5,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/labstack/echo/v4"
 
 	"unbalance/daemon/common"
 )
@@ -106,5 +109,80 @@ func TestNoCORSHeaders(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// Every state-changing route, including the fork's Auto Gather routes, needs
+// the CSRF token as well as a session.
+func TestMutatingRoutesRequireCSRFToken(t *testing.T) {
+	ts := newTestServer(t, true, mustHash(t, testPassword))
+	ts.sessions["sid"] = session{Username: "admin", CSRF: "token", Expires: time.Now().Add(time.Hour)}
+
+	checked, autoGather := 0, 0
+	for _, route := range ts.engine.Routes() {
+		if route.Method == http.MethodGet || route.Method == echo.RouteNotFound || !strings.HasPrefix(route.Path, common.APIEndpoint+"/") || openAPIRoutes[route.Path] {
+			continue
+		}
+		for _, token := range []string{"", "wrong"} {
+			req := httptest.NewRequest(route.Method, route.Path, strings.NewReader("{}"))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-CSRF-Token", token)
+			req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "sid"})
+			rec := httptest.NewRecorder()
+			ts.engine.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Errorf("%s %s with token %q answered %d, want 403", route.Method, route.Path, token, rec.Code)
+			}
+		}
+		checked++
+		if strings.Contains(route.Path, "/auto-gather/") {
+			autoGather++
+		}
+	}
+	if checked < 15 || autoGather < 10 {
+		t.Fatalf("checked only %d routes (%d Auto Gather); the route table looks wrong", checked, autoGather)
+	}
+}
+
+func TestWebsocketRejectsForeignOriginAndBadToken(t *testing.T) {
+	cases := map[string]struct {
+		origin, forwardedHost, csrf, sid string
+		want                             int
+	}{
+		"no origin":                 {"", "", "token", "sid", http.StatusForbidden},
+		"another site":              {"http://evil.example", "", "token", "sid", http.StatusForbidden},
+		"another site, proxied":     {"https://evil.example", "tower.lan", "token", "sid", http.StatusForbidden},
+		"missing token":             {"http://tower:7090", "", "", "sid", http.StatusForbidden},
+		"wrong token":               {"http://tower:7090", "", "nope", "sid", http.StatusForbidden},
+		"expired session":           {"http://tower:7090", "", "token", "old", http.StatusUnauthorized},
+		"forged session":            {"http://tower:7090", "", "token", "made-up", http.StatusUnauthorized},
+		"forged forwarded, no auth": {"http://evil.example", "evil.example", "", "", http.StatusUnauthorized},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ts := newTestServer(t, true, mustHash(t, testPassword))
+			ts.sessions["sid"] = session{Username: "admin", CSRF: "token", Expires: time.Now().Add(time.Hour)}
+			ts.sessions["old"] = session{Username: "admin", CSRF: "token", Expires: time.Now().Add(-time.Hour)}
+			req := httptest.NewRequest(http.MethodGet, "/ws?csrf="+tc.csrf, nil)
+			req.Host = "tower:7090"
+			req.Header.Set("Connection", "Upgrade")
+			req.Header.Set("Upgrade", "websocket")
+			req.Header.Set("Sec-WebSocket-Version", "13")
+			req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			if tc.forwardedHost != "" {
+				req.Header.Set("X-Forwarded-Host", tc.forwardedHost)
+			}
+			if tc.sid != "" {
+				req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: tc.sid})
+			}
+			rec := httptest.NewRecorder()
+			ts.engine.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("answered %d (%s), want %d", rec.Code, strings.TrimSpace(rec.Body.String()), tc.want)
+			}
+		})
 	}
 }

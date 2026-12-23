@@ -9,6 +9,13 @@ patch="${1:-}"
 # PRERELEASE=true marks the GitHub release as a pre-release, which
 # releases/latest (the plugin's update URL) skips.
 prerelease="${PRERELEASE:-false}"
+case "$prerelease" in
+true | false) ;;
+*)
+	echo "ERROR: PRERELEASE must be true or false, not '$prerelease'" >&2
+	exit 1
+	;;
+esac
 
 name="unbalanced"
 repo_root=$(pwd)

@@ -175,3 +175,50 @@ func TestInstallerDefaultsToAuthenticationOn(t *testing.T) {
 		t.Fatal(`installer still writes AUTH_ENABLED="false"`)
 	}
 }
+
+// An upgrade of a fork install that already has a password must keep every
+// setting and credential, and must not touch the Auto Gather schedule.
+func TestInstallerUpgradeKeepsForkSettingsAndCredentials(t *testing.T) {
+	const (
+		cfg = "SERVICE=\"enable\"\nPORT=\"7090\"\nRUNAS=\"nobody\"\nAUTH_ENABLED=\"true\"\nAUTH_USERNAME=\"kris\"\n"
+		env = "DRY_RUN=false\nNOTIFY_PLAN=0\nNOTIFY_TRANSFER=1\nRESERVED_AMOUNT=100\nRESERVED_UNIT=Gb\nRSYNC_ARGS=-X\n" +
+			"VERBOSITY=0\nREFRESH_RATE=1000\nLOG_LINES=100\nSPEED_WINDOW=90s\nTV_LIBRARY_PATH=data/media/tv\n" +
+			"AUTH_PASSWORD_HASH=$argon2id$v=19$m=65536,t=1,p=4$c2FsdA$aGFzaA\n"
+		schedule = `{"config":{"enabled":false,"hour":3,"minute":30}}`
+	)
+	dir := t.TempDir()
+	files := map[string]string{
+		"unbalanced.cfg": cfg, "unbalanced.env": env, "autogather_schedule.json": schedule,
+		"unbalanced.sessions": `{"items":{}}`, "unbalanced.hist": `{"version":2}`,
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for run := 1; run <= 2; run++ {
+		if got := runConfigCheck(t, dir); got != cfg+"AUTH_MIGRATED=\"1\"\n" {
+			t.Fatalf("run %d changed unbalanced.cfg:\n%s", run, got)
+		}
+	}
+	for name, content := range files {
+		if name == "unbalanced.cfg" {
+			continue
+		}
+		if got, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(got) != content {
+			t.Fatalf("%s changed: %v\n%s", name, err, got)
+		}
+	}
+}
+
+// Updates must keep coming from the fork, not from upstream.
+func TestInstallerStillUpdatesFromFork(t *testing.T) {
+	data, err := os.ReadFile(installerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "github.com/jbrodriguez/unbalance/releases") ||
+		strings.Count(string(data), "github.com/KRiSX85/unbalance/releases") != 2 {
+		t.Fatal("installer must download and update from KRiSX85/unbalance")
+	}
+}
