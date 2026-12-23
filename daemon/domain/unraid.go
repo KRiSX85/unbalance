@@ -18,8 +18,9 @@ type Unraid struct {
 	Disks        []*Disk   `json:"disks"`
 	BlockSize    uint64    `json:"-"`
 	// ArrayDiskIssues lists "<name>: <status>" for every assigned Data or
-	// Parity disk whose status is not DISK_OK. Parity disks are not part of
-	// Disks, so this is the only place their health is recorded.
+	// Parity disk whose status is not DISK_OK, and every assigned Data disk
+	// that is not verifiably mounted. Parity disks are not part of Disks, so
+	// this is the only place their health is recorded.
 	ArrayDiskIssues []string `json:"arrayDiskIssues,omitempty"`
 	// ResyncKnown is true only when var.ini contained parseable mdResync and
 	// mdResyncPos values. Missing or unreadable parity state must block real

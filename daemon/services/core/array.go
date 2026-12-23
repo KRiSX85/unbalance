@@ -236,7 +236,7 @@ func getArrayData() (*domain.Unraid, error) {
 	sort.Slice(disks, func(i, j int) bool { return disks[i].ID < disks[j].ID })
 
 	unraid.Disks = disks
-	unraid.ArrayDiskIssues = arrayDiskIssuesFromIni(file)
+	unraid.ArrayDiskIssues = arrayHealthIssues(file)
 
 	return unraid, nil
 }
