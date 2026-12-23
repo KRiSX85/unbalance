@@ -376,6 +376,7 @@ func TestDetectMover(t *testing.T) {
 	t.Run("stale pidfile", func(t *testing.T) {
 		proc := t.TempDir()
 		pidFile := filepath.Join(t.TempDir(), "mover.pid")
+		writeFakeProc(t, proc, 1, "/sbin/init") // a real /proc always lists processes
 		os.WriteFile(pidFile, []byte("999"), 0o644)
 		if active, info := detectMover(proc, pidFile, self); active {
 			t.Fatalf("stale pidfile must not count: %q", info)
