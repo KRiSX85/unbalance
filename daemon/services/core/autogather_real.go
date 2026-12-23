@@ -633,8 +633,9 @@ func (c *Core) executeGatherPlanRealSync(plan *domain.Plan, targetPath string) g
 		return gatherExecResult{outcome: gatherExecCancelled, reason: "stop requested before execution"}
 	}
 
-	c.state.Operation = c.createGatherOperation(*plan)
-	op := c.state.Operation
+	// Keep the operation local until it is cleared to run: a refused one must
+	// not be left visible as the active operation.
+	op := c.createGatherOperation(*plan)
 	if op == nil {
 		return gatherExecResult{outcome: gatherExecUncertain, reason: "gather operation was not created"}
 	}
@@ -647,7 +648,11 @@ func (c *Core) executeGatherPlanRealSync(plan *domain.Plan, targetPath string) g
 	if len(op.Commands) == 0 {
 		return gatherExecResult{outcome: gatherExecUncertain, reason: "gather operation has no commands"}
 	}
+	if err := admitDestinationMount(op, targetPath); err != nil {
+		return gatherExecResult{outcome: gatherExecUncertain, reason: "destination disk mount cannot be confirmed: " + err.Error()}
+	}
 
+	c.state.Operation = op
 	c.runOperation("Move")
 	return classifyGatherRealResult(op, moveBytes, c.autoGatherRealShouldStop())
 }

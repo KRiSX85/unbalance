@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"unbalance/daemon/domain"
 )
 
 // Content verification for verified source deletion.
@@ -81,6 +83,7 @@ func versionOf(id fileIdentity) inodeVersion {
 
 type contentVerifier struct {
 	src, dst *pinnedTree
+	dstMount *domain.MountIdentity // admitted destination mount, or nil
 	cancel   func() bool
 	// srcHashes lets hardlinked source names (one inode) be hashed once.
 	srcHashes map[inodeVersion]string
@@ -411,6 +414,26 @@ func (v *contentVerifier) revalidate(entry manifestEntry) string {
 	return ""
 }
 
+// destinationMountChanged returns "" when no mount was admitted (manual
+// operations), or when the destination path still resolves to the admitted
+// mount and the pinned destination root belongs to that same mount.
+func (v *contentVerifier) destinationMountChanged() string {
+	if v.dstMount == nil {
+		return ""
+	}
+	if reason := admittedMountChanged(v.dst.root, *v.dstMount); reason != "" {
+		return reason
+	}
+	id, err := fdMountID(v.dst.dirs["."].fd)
+	if err != nil {
+		return "the opened destination disk cannot be identified: " + err.Error()
+	}
+	if id != v.dstMount.ID {
+		return fmt.Sprintf("the opened destination disk is mount %s, not the admitted mount %s", id, v.dstMount.ID)
+	}
+	return ""
+}
+
 // destinationChanged compares a destination file or symlink with its
 // accepted identity, through its pinned directory.
 func (v *contentVerifier) destinationChanged(entry manifestEntry) string {
@@ -420,6 +443,9 @@ func (v *contentVerifier) destinationChanged(entry manifestEntry) string {
 	accepted, ok := v.dstIDs[entry.Rel]
 	if !ok {
 		return "destination was not verified"
+	}
+	if reason := v.destinationMountChanged(); reason != "" {
+		return reason
 	}
 	if err := v.dst.linked(filepath.Dir(entry.Rel)); err != nil {
 		return err.Error()

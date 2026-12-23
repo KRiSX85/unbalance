@@ -100,6 +100,10 @@ type deletionOptions struct {
 	// directory fsyncs and inside the hashing loops; a Stop before the first
 	// removal retains the whole item.
 	Cancel func() bool
+	// DestMount, when set (real Auto Gather), is the destination mount admitted
+	// before the transfer. The destination must still be exactly that mount
+	// when it is opened and at every check up to each unlink.
+	DestMount *domain.MountIdentity
 }
 
 type deletionResult struct {
@@ -165,8 +169,8 @@ func (r deletionResult) Summary() string {
 
 // verifiedDeleteHook lets tests act between phases. stage is one of
 // "after-manifest", "before-file-sync", "after-verify", "before-dir-sync",
-// "before-unlink", "before-quarantine", "after-quarantine" or
-// "before-restore"; rel names the entry.
+// "before-unlink", "before-quarantine", "after-quarantine", "before-restore"
+// or "after-removal"; rel names the entry.
 var verifiedDeleteHook func(stage, rel string)
 
 func callVerifiedDeleteHook(stage, rel string) {
@@ -247,6 +251,7 @@ func verifiedRemoveSource(command *domain.Command, opts deletionOptions) (deleti
 	v := &contentVerifier{
 		src:       srcTree,
 		dst:       dstTree,
+		dstMount:  opts.DestMount,
 		cancel:    opts.Cancel,
 		srcHashes: map[inodeVersion]string{},
 		dstIDs:    map[string]fileIdentity{},
@@ -255,6 +260,13 @@ func verifiedRemoveSource(command *domain.Command, opts deletionOptions) (deleti
 		result.Cancelled = true
 		result.Retained = append([]retainedEntry{{Path: paths.SrcPath, Reason: "verification stopped by the user; entire item retained"}}, result.Retained...)
 		return result
+	}
+
+	// The destination just opened must be the mount admitted before the
+	// transfer: matching content on any other filesystem proves nothing.
+	if reason := v.destinationMountChanged(); reason != "" {
+		result.Retained = append(result.Retained, retainedEntry{Path: paths.SrcPath, Reason: reason})
+		return result, nil
 	}
 
 	// Phase 1: verify every entry before deleting anything. Once an entry is
@@ -312,6 +324,10 @@ func verifiedRemoveSource(command *domain.Command, opts deletionOptions) (deleti
 		}
 	}
 	if len(result.Retained) > 0 {
+		return result, nil
+	}
+	if reason := v.destinationMountChanged(); reason != "" {
+		result.Retained = append(result.Retained, retainedEntry{Path: paths.SrcPath, Reason: reason})
 		return result, nil
 	}
 	// Last point at which Stop retains the whole item. Once removal starts the
@@ -401,6 +417,8 @@ func verifiedRemoveSource(command *domain.Command, opts deletionOptions) (deleti
 		skip[q] = struct{}{}
 	}
 	result.Retained = append(result.Retained, unexpectedRemainingEntries(paths.SrcRoot, paths.Entry, manifest, skip)...)
+
+	callVerifiedDeleteHook("after-removal", "")
 
 	if result.Complete() && opts.PruneParents {
 		pruned, err := pruneEmptyParentsPinned(srcTree, paths.Entry)

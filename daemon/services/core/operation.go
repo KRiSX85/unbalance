@@ -104,7 +104,7 @@ func (c *Core) runOperation(opName string) {
 				c.publishOperationSocket(&domain.Packet{Topic: common.EventTransferProgress, Payload: operation})
 				continue
 			}
-			deleteOpts = deletionOptions{PreTransfer: pre.Source, Cancel: c.verificationStopRequested}
+			deleteOpts = deletionOptions{PreTransfer: pre.Source, Cancel: c.verificationStopRequested, DestMount: command.DstMount}
 		}
 
 		logger.Blue("command started: (src: %s) %s ", paths.SrcRoot, cmd)
@@ -197,6 +197,13 @@ func (c *Core) runCommand(operation *domain.Operation, command *domain.Command) 
 		paths.Entry,
 		paths.DstRoot,
 	)
+
+	// Last check before rsync writes anything: a real Auto Gather destination
+	// must still be exactly the mount admitted for this show.
+	if problem := c.destinationMountProblem(command); problem != "" {
+		command.Reason = problem
+		return 0, fmt.Errorf("transfer not started: %s", problem)
+	}
 
 	// Test-only substitute for the rsync process (no /proc monitoring needed).
 	if rsyncRunHook != nil {

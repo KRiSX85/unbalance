@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"gopkg.in/ini.v1"
+
+	"unbalance/daemon/domain"
 )
 
 // A data disk can report DISK_OK while its filesystem is not mounted. If a
@@ -25,10 +27,6 @@ var (
 )
 
 var dataDiskName = regexp.MustCompile(`^disk([1-9][0-9]*)$`)
-
-type mountEntry struct {
-	root, fsType, source string
-}
 
 // arrayHealthIssues returns every reason the array's disks are not fit for
 // real Auto Gather work: disk status first, then data-disk mounts.
@@ -63,7 +61,7 @@ func dataDiskMountIssues(file *ini.File, mountInfo string) []string {
 		case len(found) > 1:
 			issues = append(issues, fmt.Sprintf("%s: %s has more than one mount; the disk cannot be verified", name, path))
 		case !isArrayDiskMount(name, found[0]):
-			issues = append(issues, fmt.Sprintf("%s: %s is not this array disk (mounted from %s, type %s)", name, path, found[0].source, found[0].fsType))
+			issues = append(issues, fmt.Sprintf("%s: %s is not this array disk (mounted from %s, type %s)", name, path, found[0].Source, found[0].FsType))
 		}
 	}
 	return issues
@@ -73,16 +71,16 @@ func dataDiskMountIssues(file *ini.File, mountInfo string) []string {
 // name. Unraid mounts disk N from /dev/mdNp1 (/dev/mdN before 6.12), or the
 // same name under /dev/mapper when encrypted. A ZFS array disk is a pool named
 // after the disk.
-func isArrayDiskMount(name string, m mountEntry) bool {
+func isArrayDiskMount(name string, m domain.MountIdentity) bool {
 	match := dataDiskName.FindStringSubmatch(name)
-	if match == nil || m.root != "/" {
+	if match == nil || m.Root != "/" {
 		return false
 	}
-	if m.fsType == "zfs" {
-		return m.source == name
+	if m.FsType == "zfs" {
+		return m.Source == name
 	}
-	device := strings.TrimPrefix(strings.TrimPrefix(m.source, "/dev/"), "mapper/")
-	return strings.HasPrefix(m.source, "/dev/") && (device == "md"+match[1] || device == "md"+match[1]+"p1")
+	device := strings.TrimPrefix(strings.TrimPrefix(m.Source, "/dev/"), "mapper/")
+	return strings.HasPrefix(m.Source, "/dev/") && (device == "md"+match[1] || device == "md"+match[1]+"p1")
 }
 
 // parseMountInfo indexes /proc/self/mountinfo by mount point. Lines without
@@ -90,15 +88,17 @@ func isArrayDiskMount(name string, m mountEntry) bool {
 // by such a line counts as not mounted. See proc_pid_mountinfo(5):
 //
 //	id parent major:minor root mountpoint options [optional...] - type source options
-func parseMountInfo(mountInfo string) map[string][]mountEntry {
-	mounts := map[string][]mountEntry{}
+func parseMountInfo(mountInfo string) map[string][]domain.MountIdentity {
+	mounts := map[string][]domain.MountIdentity{}
 	for _, line := range strings.Split(mountInfo, "\n") {
 		before, after, ok := strings.Cut(line, " - ")
 		left, right := strings.Fields(before), strings.Fields(after)
 		if !ok || len(left) < 6 || len(right) < 2 {
 			continue
 		}
-		mounts[left[4]] = append(mounts[left[4]], mountEntry{root: left[3], fsType: right[0], source: right[1]})
+		mounts[left[4]] = append(mounts[left[4]], domain.MountIdentity{
+			ID: left[0], Device: left[2], Root: left[3], FsType: right[0], Source: right[1],
+		})
 	}
 	return mounts
 }
