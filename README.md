@@ -159,6 +159,18 @@ To reset a forgotten password, clear `AUTH_PASSWORD_HASH` in `/boot/config/plugi
 
 Five wrong passwords or setup codes from one address block sign-in from that address for five minutes. The address is that of the connection, never a forwarded header, so behind a reverse proxy all clients share the proxy's address and five wrong attempts block sign-in for everybody for five minutes.
 
+#### Reverse proxies
+
+Forwarded headers (`X-Forwarded-Host`, `X-Forwarded-Proto` and `Forwarded`) are ignored unless the connection comes from a proxy you list, because any client can send them. Direct access on your network needs no configuration.
+
+Behind a reverse proxy that serves HTTPS, or that changes the `Host` header, the page loads but live updates stay disconnected until you add the proxy's own address, as unbalanced sees it, to `/boot/config/plugins/unbalanced/unbalanced.cfg` and restart unbalanced:
+
+```
+UNBALANCED_TRUSTED_PROXIES="172.18.0.5"
+```
+
+Use a comma-separated list for several addresses or CIDR ranges, and keep ranges narrow: everyone in them is trusted. An invalid entry, or one that covers every address, is logged and no proxy is trusted. The proxy must replace these headers, not add to values sent by the client; conflicting values are ignored. If live updates are refused, the log shows the address (`remoteAddr`) and the origins that were compared.
+
 Authentication can be set to Disabled on the settings page. Then anyone on your network can list and move your files, and the web UI shows a warning on every screen.
 
 Password requirements:

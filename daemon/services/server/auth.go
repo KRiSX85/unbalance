@@ -286,7 +286,7 @@ func (s *Server) validateWebsocketRequest(c echo.Context) error {
 		return echo.NewHTTPError(http.StatusUnauthorized, "authentication setup is incomplete")
 	}
 
-	allowedOrigin := requestExternalOrigin(c.Request())
+	allowedOrigin := s.externalOrigin(c.Request())
 
 	origin := c.Request().Header.Get("Origin")
 	if origin == "" {
@@ -328,7 +328,7 @@ func (s *Server) logWebsocketAuthRejection(c echo.Context, reason string, info *
 		"rejected websocket auth: reason=%q origin=%q allowedOrigin=%q host=%q forwardedHost=%q forwardedProto=%q forwarded=%q remoteAddr=%q sessionCookie=%t csrfPresent=%t csrfMatches=%t",
 		reason,
 		req.Header.Get("Origin"),
-		requestExternalOrigin(req),
+		s.externalOrigin(req),
 		req.Host,
 		req.Header.Get("X-Forwarded-Host"),
 		req.Header.Get("X-Forwarded-Proto"),
@@ -408,7 +408,7 @@ func (s *Server) createSession(c echo.Context, username string) (session, error)
 		Expires:  expiry,
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
-		Secure:   requestExternalSecure(c.Request()),
+		Secure:   s.externalSecure(c.Request()),
 	})
 
 	return sess, nil
@@ -438,7 +438,7 @@ func (s *Server) clearSession(c echo.Context) {
 		MaxAge:   -1,
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
-		Secure:   requestExternalSecure(c.Request()),
+		Secure:   s.externalSecure(c.Request()),
 	})
 }
 

@@ -11,6 +11,7 @@ import (
 	"unbalance/daemon/cmd"
 	"unbalance/daemon/domain"
 	"unbalance/daemon/lib"
+	"unbalance/daemon/services/server"
 )
 
 var Version string
@@ -20,6 +21,8 @@ var cli struct {
 	LogsDir       string `name:"logs-dir" env:"UNBALANCED_LOGS_DIR" default:"/var/log" help:"directory to store logs"`
 	DataDir       string `name:"data-dir" env:"UNBALANCED_DATA_DIR" default:"" help:"directory for mutable state (env, history, sessions, setup code); defaults to the official plugin path"`
 	SetupCodeFile string `name:"setup-code-file" default:"" help:"file that holds the one-time code needed to set the first password; defaults to /var/run/unbalanced/setup-code, or to setup-code inside a custom --data-dir"`
+
+	TrustedProxies []string `name:"trusted-proxies" env:"UNBALANCED_TRUSTED_PROXIES" help:"comma-separated IP addresses or CIDR ranges of reverse proxies whose forwarded headers are trusted; none by default"`
 
 	// Config vars. Kong may initialize these from process environment or
 	// defaults (DRY_RUN defaults to true). After path resolution, data-dir
@@ -123,14 +126,21 @@ func main() {
 		paths.LogFile,
 	)
 
+	trustedProxies, err := server.ParseTrustedProxies(cli.TrustedProxies)
+	if err != nil {
+		log.Printf("warning: trusted proxies ignored, no proxy is trusted: %s", err)
+	}
+	log.Printf("trusted proxies: %v", trustedProxies)
+
 	err = kctx.Run(&domain.Context{
-		Port:          cli.Port,
-		LogsDir:       paths.LogsDir,
-		DataDir:       paths.DataDir,
-		Paths:         paths,
-		SetupCodeFile: paths.SetupCodeFile,
-		Config:        config,
-		Hub:           pubsub.New(23),
+		Port:           cli.Port,
+		LogsDir:        paths.LogsDir,
+		DataDir:        paths.DataDir,
+		Paths:          paths,
+		SetupCodeFile:  paths.SetupCodeFile,
+		TrustedProxies: trustedProxies,
+		Config:         config,
+		Hub:            pubsub.New(23),
 	})
 	kctx.FatalIfErrorf(err)
 }

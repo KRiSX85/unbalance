@@ -156,7 +156,7 @@ func TestWebsocketRejectsForeignOriginAndBadToken(t *testing.T) {
 		"wrong token":               {"http://tower:7090", "", "nope", "sid", http.StatusForbidden},
 		"expired session":           {"http://tower:7090", "", "token", "old", http.StatusUnauthorized},
 		"forged session":            {"http://tower:7090", "", "token", "made-up", http.StatusUnauthorized},
-		"forged forwarded, no auth": {"http://evil.example", "evil.example", "", "", http.StatusUnauthorized},
+		"forged forwarded, no auth": {"http://evil.example", "evil.example", "", "", http.StatusForbidden},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

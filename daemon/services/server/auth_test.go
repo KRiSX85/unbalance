@@ -45,6 +45,7 @@ func TestSessionStillValid(t *testing.T) {
 }
 
 func TestUpgraderCheckOrigin(t *testing.T) {
+	s := &Server{ctx: &domain.Context{}}
 	cases := []struct {
 		name   string
 		origin string
@@ -55,7 +56,7 @@ func TestUpgraderCheckOrigin(t *testing.T) {
 		{"matching host accepted", "https://host.example", "host.example", true},
 		{"matching host with port", "http://host.example:8080", "host.example:8080", true},
 		{"scheme difference ignored (proxy)", "http://host.example", "host.example", true},
-		{"forwarded host accepted", "https://public.example", "internal:7090", true},
+		{"forwarded host ignored by default", "https://public.example", "internal:7090", false},
 		{"different host rejected", "https://attacker.example", "host.example", false},
 		{"malformed origin rejected", "://broken", "host.example", false},
 		{"opaque origin rejected", "null", "host.example", false},
@@ -70,10 +71,10 @@ func TestUpgraderCheckOrigin(t *testing.T) {
 			if tc.origin != "" {
 				req.Header.Set("Origin", tc.origin)
 			}
-			if tc.name == "forwarded host accepted" {
+			if tc.name == "forwarded host ignored by default" {
 				req.Header.Set("X-Forwarded-Host", "public.example")
 			}
-			got := upgrader.CheckOrigin(req)
+			got := s.checkOrigin(req)
 			if got != tc.want {
 				t.Fatalf("CheckOrigin(origin=%q,host=%q) = %v, want %v", tc.origin, tc.host, got, tc.want)
 			}
@@ -136,6 +137,7 @@ func TestValidateWebsocketRequestAllowsForwardedHTTPSOrigin(t *testing.T) {
 				AuthUsername: "admin",
 				AuthPassword: "configured",
 			},
+			TrustedProxies: testProxies(t, "192.0.2.1"), // httptest's peer address
 		},
 		sessions: newSessionStore(),
 	}
@@ -163,6 +165,7 @@ func TestValidateWebsocketRequestAllowsForwardedWSSOrigin(t *testing.T) {
 				AuthUsername: "admin",
 				AuthPassword: "configured",
 			},
+			TrustedProxies: testProxies(t, "192.0.2.1"), // httptest's peer address
 		},
 		sessions: newSessionStore(),
 	}
@@ -186,8 +189,9 @@ func TestRequestExternalSecureHonorsForwardedProto(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
 	req.Header.Set("X-Forwarded-Proto", "https")
 
-	if !requestExternalSecure(req) {
-		t.Fatal("requestExternalSecure() did not honor X-Forwarded-Proto=https")
+	s := &Server{ctx: &domain.Context{TrustedProxies: testProxies(t, "192.0.2.1")}}
+	if !s.externalSecure(req) {
+		t.Fatal("externalSecure() did not honor X-Forwarded-Proto=https")
 	}
 }
 
@@ -207,8 +211,9 @@ func TestRequestExternalProtoNormalizesWebsocketSchemes(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/", nil)
 			req.Header.Set("X-Forwarded-Proto", tc.proto)
 
-			if got := requestExternalProto(req); got != tc.want {
-				t.Fatalf("requestExternalProto() = %q, want %q", got, tc.want)
+			s := &Server{ctx: &domain.Context{TrustedProxies: testProxies(t, "192.0.2.1")}}
+			if got := s.externalProto(req); got != tc.want {
+				t.Fatalf("externalProto() = %q, want %q", got, tc.want)
 			}
 		})
 	}
