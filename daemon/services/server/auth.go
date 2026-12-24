@@ -13,6 +13,7 @@ import (
 
 	"github.com/labstack/echo/v4"
 
+	"unbalance/daemon/lib"
 	"unbalance/daemon/logger"
 )
 
@@ -675,31 +676,12 @@ func (s *Server) saveSessionsLocked() error {
 	if err != nil {
 		return err
 	}
-	tmpName := location + ".tmp"
-
-	file, err := os.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	data, err := json.Marshal(sessionStore{
+		Items:       s.sessions,
+		LastEnabled: s.authRequired(),
+	})
 	if err != nil {
 		return err
 	}
-
-	store := sessionStore{
-		Items:       s.sessions,
-		LastEnabled: s.authRequired(),
-	}
-
-	encoder := json.NewEncoder(file)
-	if err := encoder.Encode(store); err != nil {
-		_ = file.Close()
-		return err
-	}
-
-	if err := file.Close(); err != nil {
-		return err
-	}
-
-	if err := os.Rename(tmpName, location); err != nil {
-		return err
-	}
-
-	return os.Chmod(location, 0o600)
+	return lib.WriteAuthFile(location, append(data, '\n'))
 }

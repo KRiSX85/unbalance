@@ -17,8 +17,9 @@ const (
 	ScheduleFilename = "autogather_schedule.json"
 
 	// The first-password setup code: RAM-backed for the official instance, or
-	// SetupCodeFilename inside a custom data directory.
+	// SetupCodeDir/SetupCodeFilename inside a custom data directory.
 	DefaultSetupCodeFile = "/var/run/unbalanced/setup-code"
+	SetupCodeDir         = "setup"
 	SetupCodeFilename    = "setup-code"
 	RsyncArgs       = "-avPR"
 )

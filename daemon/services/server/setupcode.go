@@ -3,11 +3,9 @@ package server
 import (
 	"crypto/rand"
 	"crypto/subtle"
-	"errors"
-	"os"
-	"path/filepath"
 	"strings"
 
+	"unbalance/daemon/lib"
 	"unbalance/daemon/logger"
 )
 
@@ -92,7 +90,7 @@ func (s *Server) removeSetupCodeLocked() {
 	s.setupCode = ""
 	s.setupFailures = 0
 
-	if err := os.Remove(s.ctx.SetupCodeFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := lib.RemovePrivateFile(s.ctx.SetupCodeFile, isSetupCodeFile); err != nil {
 		logger.Red("unable to remove the setup code file %s: %s", s.ctx.SetupCodeFile, err)
 	}
 }
@@ -107,33 +105,19 @@ func (s *Server) setupCodeMatchesLocked(input string) bool {
 	return subtle.ConstantTimeCompare([]byte(normalizeSetupCode(input)), []byte(s.setupCode)) == 1
 }
 
-// writeSetupCodeFile writes the formatted code readable by its owner only.
-// It writes a temporary file and renames it, so a reader never sees half a
-// code.
+// writeSetupCodeFile writes the formatted code readable by its owner only, in a
+// directory only its owner can enter (see lib.WritePrivateFile).
 func writeSetupCodeFile(location, code string) error {
-	if location == "" {
-		return errors.New("no setup code file configured")
-	}
+	return lib.WritePrivateFile(location, []byte(formatSetupCode(code)+"\n"), isSetupCodeFile)
+}
 
-	if err := os.MkdirAll(filepath.Dir(location), 0o700); err != nil {
-		return err
+// isSetupCodeFile recognizes a file that writeSetupCodeFile wrote, so a wrong
+// --setup-code-file can never replace or delete anything else.
+func isSetupCodeFile(data []byte) bool {
+	line, ok := strings.CutSuffix(string(data), "\n")
+	if !ok || len(line) != setupCodeLength+1 {
+		return false
 	}
-
-	tmpName := location + ".tmp"
-	if err := os.WriteFile(tmpName, []byte(formatSetupCode(code)+"\n"), 0o600); err != nil {
-		return err
-	}
-
-	// WriteFile keeps the mode of a file that already exists.
-	if err := os.Chmod(tmpName, 0o600); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-
-	if err := os.Rename(tmpName, location); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-
-	return nil
+	code := normalizeSetupCode(line)
+	return len(code) == setupCodeLength && formatSetupCode(code) == line && strings.Trim(code, setupCodeAlphabet) == ""
 }

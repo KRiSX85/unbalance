@@ -153,7 +153,7 @@ After installing the plugin, you can access the web UI, via the following method
 
 unbalanced asks for a password by default. Installs that had authentication disabled are switched to enabled once, when they upgrade to the release that made it the default.
 
-The first time you open the web UI, it asks for a setup code and a new admin password. The code proves you have access to the server: find it in Unraid under Settings, unbalanced, or run `cat /var/run/unbalanced/setup-code` on the server. With a custom `--data-dir`, the code is in the file `setup-code` inside that directory instead. A new code is made each time unbalanced starts without a password, and after 20 wrong codes; it is removed once the password is set.
+The first time you open the web UI, it asks for a setup code and a new admin password. The code proves you have access to the server: find it in Unraid under Settings, unbalanced, or run `cat /var/run/unbalanced/setup-code` on the server. With a custom `--data-dir`, the code is in the file `setup/setup-code` inside that directory instead. A new code is made each time unbalanced starts without a password, and after 20 wrong codes; it is removed once the password is set.
 
 To reset a forgotten password, clear `AUTH_PASSWORD_HASH` in `/boot/config/plugins/unbalanced/unbalanced.env` and restart unbalanced. A new setup code then appears on the settings page.
 

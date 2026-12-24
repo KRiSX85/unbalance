@@ -14,6 +14,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"unbalance/daemon/domain"
+	"unbalance/daemon/lib"
 )
 
 const testPassword = "correct horse battery"
@@ -38,7 +39,7 @@ func newTestServer(t *testing.T, enabled bool, hash string) *testServer {
 				AuthUsername: "admin",
 				AuthPassword: hash,
 			},
-			SetupCodeFile: filepath.Join(dir, "run", "unbalanced", "setup-code"),
+			SetupCodeFile: filepath.Join(dir, "unbalanced", "setup-code"),
 			Paths:         domain.RuntimePaths{SessionsFile: filepath.Join(dir, "unbalanced.sessions")},
 		},
 		sessions: newSessionStore(),
@@ -356,5 +357,77 @@ func TestThrottleIgnoresForwardedFor(t *testing.T) {
 				t.Fatalf("attempt after %d failures with a new forwarded address answered %d, want 429", maxLoginAttempts, code)
 			}
 		})
+	}
+}
+
+func TestSetupCodeFileIsRecognized(t *testing.T) {
+	code, err := newSetupCode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !isSetupCodeFile([]byte(formatSetupCode(code) + "\n")) {
+		t.Fatalf("own code %s not recognized", code)
+	}
+	for _, other := range []string{"", "ABCD-EFGH", "abcd-efgh\n", "ABCDE-FGH\n", "ABCD-EFG0\n", "ABCD-EFGH\nX", "AUTH_PASS\n", "DRY_RUN=1\n"} {
+		if isSetupCodeFile([]byte(other)) {
+			t.Errorf("%q recognized as a setup code", other)
+		}
+	}
+}
+
+// A wrong --setup-code-file must not cost the administrator a file at start-up.
+func TestStartUpLeavesUnrelatedFileAtSetupCodePath(t *testing.T) {
+	for _, hash := range []string{"", mustHash(t, testPassword)} {
+		ts := newTestServer(t, true, hash)
+		if err := os.MkdirAll(filepath.Dir(ts.ctx.SetupCodeFile), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(ts.ctx.SetupCodeFile, []byte("something important\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ts.prepareSetupCode()
+		if got, err := os.ReadFile(ts.ctx.SetupCodeFile); err != nil || string(got) != "something important\n" {
+			t.Fatalf("file changed: %q %v", got, err)
+		}
+		if hash == "" {
+			if rec := ts.setup("", testPassword, "10.0.0.1"); rec.Code != http.StatusForbidden {
+				t.Fatalf("without a stored code nothing may be accepted: %d", rec.Code)
+			}
+		}
+	}
+}
+
+func TestIsolatedInstanceCannotReachOfficialAuthentication(t *testing.T) {
+	official := t.TempDir()
+	files := map[string]string{"unbalanced.sessions": `{"items":{}}`, "setup-code": "ABCD-EFGH\n"}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(official, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ts := newTestServer(t, true, "")
+	lib.ProtectDirs(official)
+	t.Cleanup(func() { lib.ProtectDirs() })
+
+	// Both locations are redirected after start-up.
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(filepath.Dir(official), alias); err != nil {
+		t.Fatal(err)
+	}
+	ts.ctx.SetupCodeFile = filepath.Join(alias, filepath.Base(official), "setup-code")
+	ts.ctx.Paths.SessionsFile = filepath.Join(alias, filepath.Base(official), "unbalanced.sessions")
+	ts.prepareSetupCode()
+	ts.sessions["mine"] = session{Username: "admin"}
+	if err := ts.saveSessionsLocked(); err == nil {
+		t.Fatal("saving sessions into the official directory must fail")
+	}
+	ts.removeSetupCodeLocked()
+	for name, want := range files {
+		if got, err := os.ReadFile(filepath.Join(official, name)); err != nil || string(got) != want {
+			t.Fatalf("official %s changed: %q %v", name, got, err)
+		}
+	}
+	if rec := ts.setup("ABCD-EFGH", testPassword, "10.0.0.1"); rec.Code != http.StatusForbidden {
+		t.Fatalf("the official code must not work here: %d", rec.Code)
 	}
 }

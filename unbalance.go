@@ -20,7 +20,7 @@ var cli struct {
 	Port          string `name:"port" default:"7090" help:"port to listen on"`
 	LogsDir       string `name:"logs-dir" env:"UNBALANCED_LOGS_DIR" default:"/var/log" help:"directory to store logs"`
 	DataDir       string `name:"data-dir" env:"UNBALANCED_DATA_DIR" default:"" help:"directory for mutable state (env, history, sessions, setup code); defaults to the official plugin path"`
-	SetupCodeFile string `name:"setup-code-file" default:"" help:"file that holds the one-time code needed to set the first password; defaults to /var/run/unbalanced/setup-code, or to setup-code inside a custom --data-dir"`
+	SetupCodeFile string `name:"setup-code-file" default:"" help:"file that holds the one-time code needed to set the first password; defaults to /var/run/unbalanced/setup-code, or to setup/setup-code inside a custom --data-dir. Its directory must be private (mode 700)"`
 
 	TrustedProxies []string `name:"trusted-proxies" env:"UNBALANCED_TRUSTED_PROXIES" help:"comma-separated IP addresses or CIDR ranges of reverse proxies whose forwarded headers are trusted; none by default"`
 
@@ -60,6 +60,13 @@ func main() {
 	)
 	if err != nil {
 		log.Fatalf("runtime paths: %s", err)
+	}
+
+	// Before anything is written: a process with its own data directory must
+	// stay out of the official instance's files.
+	lib.ProtectDirs(paths.ProtectedDirs...)
+	if err := domain.RefuseLinkedFiles(paths); err != nil {
+		log.Fatalf("runtime files: %s", err)
 	}
 
 	if err := domain.EnsureRuntimeDirs(paths); err != nil {

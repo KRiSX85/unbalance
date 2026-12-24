@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"unbalance/daemon/common"
 )
@@ -35,6 +36,9 @@ type RuntimePaths struct {
 	LogFile      string
 	// SetupCodeFile holds the one-time code that authorizes the first password.
 	SetupCodeFile string
+	// ProtectedDirs belong to the official instance. They are set only for a
+	// process with its own data directory, which must never write there.
+	ProtectedDirs []string
 }
 
 // ResolveRuntimeOptions controls empty-value rejection and custom-path isolation.
@@ -45,7 +49,7 @@ type ResolveRuntimeOptions struct {
 	// (Kong always fills its default, so presence must be detected separately).
 	CustomLogsDir bool
 	// SetupCodeFile is --setup-code-file. Empty means the official path, or
-	// setup-code inside a custom data directory.
+	// setup/setup-code inside a custom data directory.
 	SetupCodeFile string
 }
 
@@ -141,6 +145,10 @@ func ResolveRuntimePaths(dataDirValue, logsDirValue string, opts ResolveRuntimeO
 		SetupCodeFile: setupCodeFile,
 	}
 
+	if customData {
+		paths.ProtectedDirs = []string{isolationOfficialDataDir, filepath.Dir(isolationOfficialSetupCodeFile)}
+	}
+
 	if err := rejectMutablePathCollisions(paths); err != nil {
 		return RuntimePaths{}, err
 	}
@@ -156,7 +164,7 @@ func ResolveRuntimePaths(dataDirValue, logsDirValue string, opts ResolveRuntimeO
 func resolveSetupCodeFile(explicit, dataDir string, customData bool) (string, error) {
 	if explicit == "" {
 		if customData {
-			return filepath.Join(dataDir, common.SetupCodeFilename), nil
+			return filepath.Join(dataDir, common.SetupCodeDir, common.SetupCodeFilename), nil
 		}
 		return isolationOfficialSetupCodeFile, nil
 	}
@@ -198,6 +206,37 @@ func rejectMutablePathCollisions(paths RuntimePaths) error {
 	return nil
 }
 
+// RefuseLinkedFiles stops a process with its own data directory from starting
+// when one of the files it appends to or rewrites is a link, because the target
+// could belong to the official instance. Credential files are additionally
+// protected at every write (lib.WriteAuthFile).
+func RefuseLinkedFiles(paths RuntimePaths) error {
+	if len(paths.ProtectedDirs) == 0 {
+		return nil
+	}
+	schedule := filepath.Join(paths.DataDir, common.ScheduleFilename)
+	marker := filepath.Join(paths.DataDir, "autogather_controlled.active")
+	for _, path := range []string{
+		paths.EnvFile, paths.HistoryFile, paths.SessionsFile, paths.LogFile,
+		schedule, schedule + ".tmp", marker, marker + ".tmp",
+	} {
+		info, err := os.Lstat(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%s is a link or not a regular file", path)
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink > 1 {
+			return fmt.Errorf("%s is a hard link to another file", path)
+		}
+	}
+	return nil
+}
+
 // EnsureRuntimeDirs creates the data and log directories when missing and verifies
 // they are writable. It does not copy or migrate files from another directory.
 func EnsureRuntimeDirs(paths RuntimePaths) error {
@@ -223,11 +262,19 @@ func ensureWritableDir(dir string) error {
 		return fmt.Errorf("not a directory")
 	}
 
-	probe := filepath.Join(dir, ".unbalanced-write-test")
-	if err := os.WriteFile(probe, []byte("ok"), 0o600); err != nil {
+	// CreateTemp never opens an existing file or follows a link.
+	probe, err := os.CreateTemp(dir, ".unbalanced-write-test-*")
+	if err != nil {
 		return fmt.Errorf("not writable: %w", err)
 	}
-	_ = os.Remove(probe)
+	defer os.Remove(probe.Name())
+	if _, err := probe.WriteString("ok"); err != nil {
+		_ = probe.Close()
+		return fmt.Errorf("not writable: %w", err)
+	}
+	if err := probe.Close(); err != nil {
+		return fmt.Errorf("not writable: %w", err)
+	}
 	return nil
 }
 
