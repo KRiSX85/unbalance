@@ -23,6 +23,58 @@ repo_root=$(pwd)
 # Get the current date in the specified format
 version=$(date '+%Y.%m.%d')
 
+# The release tag must name the exact commit these artifacts are built from.
+# Without --target, GitHub tags the default branch, whatever branch was built.
+tag="$version$patch"
+commit=$(git rev-parse --verify HEAD)
+
+fail() {
+	echo "ERROR: $*" >&2
+	exit 1
+}
+
+# source_changes lists uncommitted files other than this script's own output.
+source_changes() {
+	git status --porcelain -- . ':(exclude)meta/plugin/VERSION' ":(exclude)$name.plg"
+}
+
+# remote_tag_commit prints the commit the tag names on origin, or nothing.
+remote_tag_commit() {
+	local refs
+	refs=$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}") || return 1
+	# an annotated tag lists its commit on the ^{} line, which comes second
+	printf '%s\n' "$refs" | awk 'NF { found = $1 } END { print found }'
+}
+
+# check_release_source refuses to publish unless the artifacts come from
+# $commit and the tag is unused or already names $commit.
+check_release_source() {
+	local changes remote_commit local_commit
+	[ "$(git rev-parse --verify HEAD)" = "$commit" ] || fail "HEAD moved away from $commit during the build"
+	changes=$(source_changes) || fail "unable to check for uncommitted changes"
+	[ -z "$changes" ] || fail "uncommitted changes would not be in the tagged commit:"$'\n'"$changes"
+	remote_commit=$(remote_tag_commit) || fail "unable to read the tags on origin"
+	if [ -n "$remote_commit" ] && [ "$remote_commit" != "$commit" ]; then
+		fail "tag $tag already names $remote_commit on origin, not $commit"
+	fi
+	local_commit=$(git rev-parse --quiet --verify "refs/tags/$tag^{commit}" || true)
+	if [ -n "$local_commit" ] && [ "$local_commit" != "$commit" ]; then
+		fail "local tag $tag already names $local_commit, not $commit"
+	fi
+}
+
+if [ "${SKIP_RELEASE:-}" != "1" ]; then
+	# Publish only to the repository whose tags are checked. gh would otherwise
+	# choose one itself, which in a fork can be the upstream repository.
+	origin_repo=$(git remote get-url origin | sed -nE 's#^(https://([^@/]*@)?github\.com/|git@github\.com:|ssh://git@github\.com/)([^/]+/[^/]+)$#\3#p' | sed 's/\.git$//')
+	repo="${GITHUB_REPOSITORY:-$origin_repo}"
+	[ -n "$repo" ] || fail "unable to tell which GitHub repository to publish to"
+	if [ -n "$origin_repo" ] && [ "$repo" != "$origin_repo" ]; then
+		fail "GITHUB_REPOSITORY is $repo but origin is $origin_repo"
+	fi
+	check_release_source
+fi
+
 # build the plugin
 
 # make local
@@ -180,15 +232,27 @@ if [ "${SKIP_RELEASE:-}" = "1" ]; then
 fi
 
 # release the plugin
-# Create a release with the tag name
-release_flags=()
+# Create a release with the tag name, on the commit that was built
+check_release_source
+release_flags=(--repo "$repo" --target "$commit")
 if [ "$prerelease" = "true" ]; then
 	release_flags+=(--prerelease)
 fi
-gh release create "$version$patch" -F "$changes_file" ${release_flags[@]+"${release_flags[@]}"}
+gh release create "$tag" -F "$changes_file" "${release_flags[@]}"
+
+# Confirm where the tag landed before anything is attached to it.
+published=""
+for attempt in 1 2 3 4 5; do
+	published=$(remote_tag_commit) || published=""
+	[ -z "$published" ] || break
+	sleep "${TAG_CHECK_DELAY:-2}"
+done
+if [ "$published" != "$commit" ]; then
+	fail "release $tag was created but its tag names '${published:-nothing}', not $commit; nothing was uploaded, remove that release"
+fi
 
 # Upload the TGZ artifact
-gh release upload "$version$patch" ./"$archive" --clobber
+gh release upload "$tag" ./"$archive" --clobber --repo "$repo"
 
 # Upload the XML artifact
-gh release upload "$version$patch" ./"$name.plg" --clobber
+gh release upload "$tag" ./"$name.plg" --clobber --repo "$repo"
