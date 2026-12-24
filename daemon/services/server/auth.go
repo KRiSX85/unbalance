@@ -49,6 +49,10 @@ type authStatus struct {
 	Authenticated bool   `json:"authenticated"`
 	Username      string `json:"username"`
 	CSRFToken     string `json:"csrfToken"`
+	// SetupCodeElsewhere tells the setup screen that the code is not at the
+	// official location, which the settings page shows. The path itself is only
+	// in the log, because this status needs no login.
+	SetupCodeElsewhere bool `json:"setupCodeElsewhere,omitempty"`
 }
 
 func (s *Server) authConfigured() bool {
@@ -74,6 +78,8 @@ func (s *Server) authStatus(c echo.Context) error {
 		Authenticated: ok,
 		Username:      username,
 		CSRFToken:     csrfToken,
+
+		SetupCodeElsewhere: s.authRequired() && !s.authConfigured() && !s.setupCodeIsOfficial(),
 	})
 }
 

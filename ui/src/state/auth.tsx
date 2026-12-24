@@ -11,6 +11,7 @@ interface AuthStore {
   authenticated: boolean;
   username: string;
   csrfToken: string;
+  setupCodeElsewhere: boolean;
   error: string;
   actions: {
     load: () => Promise<void>;
@@ -30,6 +31,7 @@ export const useAuthStore = create<AuthStore>()(
     authenticated: false,
     username: 'admin',
     csrfToken: '',
+    setupCodeElsewhere: false,
     error: '',
     actions: {
       load: async () => {
@@ -43,6 +45,7 @@ export const useAuthStore = create<AuthStore>()(
             state.authenticated = status.authenticated;
             state.username = status.username || 'admin';
             state.csrfToken = status.csrfToken || '';
+            state.setupCodeElsewhere = status.setupCodeElsewhere === true;
             state.error = '';
           });
         } catch (e) {
@@ -121,4 +124,6 @@ export const useAuthenticated = () =>
   useAuthStore((state) => state.authenticated);
 export const useAuthUsername = () => useAuthStore((state) => state.username);
 export const useAuthCSRFToken = () => useAuthStore((state) => state.csrfToken);
+export const useSetupCodeElsewhere = () =>
+  useAuthStore((state) => state.setupCodeElsewhere);
 export const useAuthError = () => useAuthStore((state) => state.error);

@@ -300,6 +300,7 @@ export interface AuthStatus {
   authenticated: boolean;
   username: string;
   csrfToken: string;
+  setupCodeElsewhere?: boolean;
 }
 
 export interface Unraid {

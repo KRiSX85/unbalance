@@ -10,6 +10,7 @@ import {
   useAuthEnabled,
   useAuthError,
   useAuthUsername,
+  useSetupCodeElsewhere,
 } from '~/state/auth';
 
 interface AuthGateProps {
@@ -21,6 +22,7 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
   const configured = useAuthConfigured();
   const authError = useAuthError();
   const storedUsername = useAuthUsername();
+  const setupCodeElsewhere = useSetupCodeElsewhere();
   const { login, setup, clearError } = useAuthActions();
 
   const [setupCode, setSetupCode] = React.useState('');
@@ -84,13 +86,21 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
               No admin password has been created yet. Enter the setup code to
               create it.
             </p>
-            <p>
-              Find the setup code in Unraid: Settings, unbalanced. Or run{' '}
-              <code className="text-slate-100">
-                cat /var/run/unbalanced/setup-code
-              </code>{' '}
-              on the server.
-            </p>
+            {setupCodeElsewhere ? (
+              <p>
+                This copy of unbalanced runs with its own data folder, so its
+                setup code is not on the Unraid settings page. Its log on the
+                server shows the file that holds the code.
+              </p>
+            ) : (
+              <p>
+                Find the setup code in Unraid: Settings, unbalanced. Or run{' '}
+                <code className="text-slate-100">
+                  cat /var/run/unbalanced/setup-code
+                </code>{' '}
+                on the server.
+              </p>
+            )}
             <p>
               Passwords must be 8-256 characters. Special characters are
               allowed, and there are no uppercase, number, or symbol

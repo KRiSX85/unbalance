@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"strings"
 
+	"unbalance/daemon/common"
 	"unbalance/daemon/lib"
 	"unbalance/daemon/logger"
 )
@@ -81,7 +82,17 @@ func (s *Server) replaceSetupCodeLocked() {
 	}
 
 	s.setupCode = code
-	logger.Blue("password setup is pending: the setup code is in %s and on the plugin's settings page", s.ctx.SetupCodeFile)
+	where := ""
+	if s.setupCodeIsOfficial() {
+		where = " and on the plugin's settings page"
+	}
+	logger.Blue("password setup is pending: the setup code is in %s%s", s.ctx.SetupCodeFile, where)
+}
+
+// setupCodeIsOfficial reports whether the code is where the plugin's settings
+// page looks for it.
+func (s *Server) setupCodeIsOfficial() bool {
+	return s.ctx.SetupCodeFile == common.DefaultSetupCodeFile
 }
 
 // removeSetupCodeLocked forgets the code and deletes its file. The caller

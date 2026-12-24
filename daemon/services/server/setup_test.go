@@ -13,6 +13,7 @@ import (
 	"github.com/labstack/echo/v4"
 	"golang.org/x/crypto/bcrypt"
 
+	"unbalance/daemon/common"
 	"unbalance/daemon/domain"
 	"unbalance/daemon/lib"
 )
@@ -429,5 +430,24 @@ func TestIsolatedInstanceCannotReachOfficialAuthentication(t *testing.T) {
 	}
 	if rec := ts.setup("ABCD-EFGH", testPassword, "10.0.0.1"); rec.Code != http.StatusForbidden {
 		t.Fatalf("the official code must not work here: %d", rec.Code)
+	}
+}
+
+func TestStatusSaysWhetherSetupCodeIsAtOfficialLocation(t *testing.T) {
+	status := func(ts *testServer) string {
+		rec := httptest.NewRecorder()
+		ts.engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/auth/status", nil))
+		return rec.Body.String()
+	}
+	custom := newTestServer(t, true, "")
+	if body := status(custom); !strings.Contains(body, `"setupCodeElsewhere":true`) || strings.Contains(body, filepath.Dir(custom.ctx.SetupCodeFile)) {
+		t.Fatalf("custom location is announced without its path: %s", body)
+	}
+	custom.ctx.SetupCodeFile = common.DefaultSetupCodeFile
+	if body := status(custom); strings.Contains(body, "setupCodeElsewhere") {
+		t.Fatalf("official location: %s", body)
+	}
+	if body := status(newTestServer(t, true, mustHash(t, testPassword))); strings.Contains(body, "setupCodeElsewhere") {
+		t.Fatalf("nothing to announce once a password exists: %s", body)
 	}
 }
