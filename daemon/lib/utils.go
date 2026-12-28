@@ -1,6 +1,7 @@
 package lib
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -290,18 +291,9 @@ func SaveEnv(location string, config domain.Config) error {
 	file.Section("").Key("TV_LIBRARY_PATH").SetValue(config.TvLibraryPath)
 	file.Section("").Key("AUTH_PASSWORD_HASH").SetValue(config.AuthPassword)
 
-	tmpName := location + ".tmp"
-	if err := file.SaveTo(tmpName); err != nil {
+	var content bytes.Buffer
+	if _, err := file.WriteTo(&content); err != nil {
 		return err
 	}
-	if err := os.Chmod(tmpName, 0o600); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := os.Rename(tmpName, location); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-
-	return os.Chmod(location, 0o600)
+	return WriteAuthFile(location, content.Bytes())
 }

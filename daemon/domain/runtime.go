@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"unbalance/daemon/common"
 )
@@ -19,6 +20,8 @@ var (
 var (
 	isolationOfficialDataDir = common.DefaultDataDir
 	isolationOfficialLogsDir = common.DefaultLogsDir
+
+	isolationOfficialSetupCodeFile = common.DefaultSetupCodeFile
 )
 
 // RuntimePaths holds all mutable on-disk locations for one unbalanced process.
@@ -31,6 +34,11 @@ type RuntimePaths struct {
 	HistoryFile  string
 	SessionsFile string
 	LogFile      string
+	// SetupCodeFile holds the one-time code that authorizes the first password.
+	SetupCodeFile string
+	// ProtectedDirs belong to the official instance. They are set only for a
+	// process with its own data directory, which must never write there.
+	ProtectedDirs []string
 }
 
 // ResolveRuntimeOptions controls empty-value rejection and custom-path isolation.
@@ -40,6 +48,9 @@ type ResolveRuntimeOptions struct {
 	// CustomLogsDir is true when --logs-dir or UNBALANCED_LOGS_DIR was supplied
 	// (Kong always fills its default, so presence must be detected separately).
 	CustomLogsDir bool
+	// SetupCodeFile is --setup-code-file. Empty means the official path, or
+	// setup/setup-code inside a custom data directory.
+	SetupCodeFile string
 }
 
 // ResolveRuntimePaths builds mutable runtime paths.
@@ -118,6 +129,11 @@ func ResolveRuntimePaths(dataDirValue, logsDirValue string, opts ResolveRuntimeO
 		logsDir = resolvedLogs
 	}
 
+	setupCodeFile, err := resolveSetupCodeFile(strings.TrimSpace(opts.SetupCodeFile), dataDir, customData)
+	if err != nil {
+		return RuntimePaths{}, err
+	}
+
 	paths := RuntimePaths{
 		DataDir:      dataDir,
 		LogsDir:      logsDir,
@@ -125,6 +141,12 @@ func ResolveRuntimePaths(dataDirValue, logsDirValue string, opts ResolveRuntimeO
 		HistoryFile:  filepath.Join(dataDir, common.HistoryFilename),
 		SessionsFile: filepath.Join(dataDir, common.SessionFilename),
 		LogFile:      filepath.Join(logsDir, common.LogFilename),
+
+		SetupCodeFile: setupCodeFile,
+	}
+
+	if customData {
+		paths.ProtectedDirs = []string{isolationOfficialDataDir, filepath.Dir(isolationOfficialSetupCodeFile)}
 	}
 
 	if err := rejectMutablePathCollisions(paths); err != nil {
@@ -134,8 +156,45 @@ func ResolveRuntimePaths(dataDirValue, logsDirValue string, opts ResolveRuntimeO
 	return paths, nil
 }
 
+// resolveSetupCodeFile keeps a process with a custom data directory away from
+// the official instance: its code lives in its own data directory, and an
+// explicit path may not reach the official code file or data directory. The
+// daemon removes this file at start, so sharing it would delete or replace the
+// official instance's code.
+func resolveSetupCodeFile(explicit, dataDir string, customData bool) (string, error) {
+	if explicit == "" {
+		if customData {
+			return filepath.Join(dataDir, common.SetupCodeDir, common.SetupCodeFilename), nil
+		}
+		return isolationOfficialSetupCodeFile, nil
+	}
+	resolved, err := resolvePathExisting(explicit)
+	if err != nil {
+		return "", fmt.Errorf("setup code file %s: %w", explicit, err)
+	}
+	if !customData {
+		return resolved, nil
+	}
+	official, err := resolvePathExisting(isolationOfficialSetupCodeFile)
+	if err != nil {
+		official = filepath.Clean(isolationOfficialSetupCodeFile)
+	}
+	officialData, err := resolvePathExisting(isolationOfficialDataDir)
+	if err != nil {
+		officialData = filepath.Clean(isolationOfficialDataDir)
+	}
+	if resolved == official || sameOrBeneath(resolved, officialData) {
+		return "", fmt.Errorf(
+			"setup code file %s resolves to %s which belongs to the official instance; choose a different --setup-code-file",
+			explicit, resolved,
+		)
+	}
+	return resolved, nil
+}
+
 func rejectMutablePathCollisions(paths RuntimePaths) error {
-	files := []string{paths.EnvFile, paths.HistoryFile, paths.SessionsFile, paths.LogFile}
+	files := []string{paths.EnvFile, paths.HistoryFile, paths.SessionsFile, paths.LogFile,
+		filepath.Join(paths.DataDir, common.ScheduleFilename), paths.SetupCodeFile}
 	seen := make(map[string]string, len(files))
 	for _, f := range files {
 		key := filepath.Clean(f)
@@ -143,6 +202,37 @@ func rejectMutablePathCollisions(paths RuntimePaths) error {
 			return fmt.Errorf("mutable path collision: %s and %s resolve to the same file", prev, f)
 		}
 		seen[key] = f
+	}
+	return nil
+}
+
+// RefuseLinkedFiles stops a process with its own data directory from starting
+// when one of the files it appends to or rewrites is a link, because the target
+// could belong to the official instance. Credential files are additionally
+// protected at every write (lib.WriteAuthFile).
+func RefuseLinkedFiles(paths RuntimePaths) error {
+	if len(paths.ProtectedDirs) == 0 {
+		return nil
+	}
+	schedule := filepath.Join(paths.DataDir, common.ScheduleFilename)
+	marker := filepath.Join(paths.DataDir, "autogather_controlled.active")
+	for _, path := range []string{
+		paths.EnvFile, paths.HistoryFile, paths.SessionsFile, paths.LogFile,
+		schedule, schedule + ".tmp", marker, marker + ".tmp",
+	} {
+		info, err := os.Lstat(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%s is a link or not a regular file", path)
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink > 1 {
+			return fmt.Errorf("%s is a hard link to another file", path)
+		}
 	}
 	return nil
 }
@@ -172,11 +262,19 @@ func ensureWritableDir(dir string) error {
 		return fmt.Errorf("not a directory")
 	}
 
-	probe := filepath.Join(dir, ".unbalanced-write-test")
-	if err := os.WriteFile(probe, []byte("ok"), 0o600); err != nil {
+	// CreateTemp never opens an existing file or follows a link.
+	probe, err := os.CreateTemp(dir, ".unbalanced-write-test-*")
+	if err != nil {
 		return fmt.Errorf("not writable: %w", err)
 	}
-	_ = os.Remove(probe)
+	defer os.Remove(probe.Name())
+	if _, err := probe.WriteString("ok"); err != nil {
+		_ = probe.Close()
+		return fmt.Errorf("not writable: %w", err)
+	}
+	if err := probe.Close(); err != nil {
+		return fmt.Errorf("not writable: %w", err)
+	}
 	return nil
 }
 

@@ -189,6 +189,7 @@ func (c *Core) gatherMove(planID, target string) {
 	}
 	plan.Target = target
 
+	c.clearStopLatchForAdmission()
 	c.state.Status = common.OpGatherMove
 	c.state.Unraid = c.refreshUnraid()
 	c.state.Operation = c.createGatherOperation(plan)

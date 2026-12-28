@@ -1,3 +1,4 @@
+import type { ArrayGateView } from '~/helpers/auto-gather-schedule-ui';
 import { State, Op, Branch, AuthStatus, Sizes, AutoGatherScanResult, AutoGatherCanonicalPlanResult, AutoGatherDryRunState, AutoGatherRealPrepareResult, AutoGatherRealState, AutoGatherControlledState, AutoGatherScheduleStatus, Config } from '~/types';
 
 export class Api {
@@ -65,12 +66,12 @@ export class Api {
     return response.json();
   }
 
-  static async setup(username: string, password: string): Promise<AuthStatus> {
+  static async setup(code: string, password: string): Promise<AuthStatus> {
     const response = await fetch(`${Api.host}/auth/setup`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       credentials: 'same-origin',
-      body: JSON.stringify({ username, password }),
+      body: JSON.stringify({ code, password }),
     });
 
     if (!response.ok) {
@@ -344,6 +345,16 @@ export class Api {
 
   static async getAutoGatherControlledStatus(): Promise<AutoGatherControlledState> {
     const response = await fetch(`${Api.host}/auto-gather/controlled/status`, {
+      credentials: 'same-origin',
+    });
+    if (!response.ok) {
+      throw new Error(await response.text());
+    }
+    return response.json();
+  }
+
+  static async getAutoGatherArrayGate(): Promise<ArrayGateView> {
+    const response = await fetch(`${Api.host}/auto-gather/array-gate`, {
       credentials: 'same-origin',
     });
     if (!response.ok) {

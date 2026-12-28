@@ -28,6 +28,7 @@ import {
   AutoGatherRealPrepareResult,
   AutoGatherRealState,
 } from '~/types';
+import { ArrayGateIndicator } from '~/shared/array-gate/array-gate-indicator';
 
 const cardClass =
   'rounded-lg border border-slate-200 dark:border-gray-800 bg-white dark:bg-gray-900/40 p-3';
@@ -321,6 +322,11 @@ export const ControlledLastRunSummary: React.FunctionComponent<{
           {state.failedShowName || state.failedShow}: {state.failureReason}
         </div>
       )}
+      {state.endReason && (
+        <div className="text-sm text-amber-800 dark:text-amber-300 mt-1">
+          Ended early: {state.endReason}
+        </div>
+      )}
       {completed.length > 0 && (
         <>
           <button
@@ -529,6 +535,7 @@ export const AutoGatherPageHeader: React.FunctionComponent<
       </p>
     </div>
     <GlobalDryRunBanner globalDryRun={globalDryRun} />
+    <ArrayGateIndicator />
     {children}
   </div>
 );

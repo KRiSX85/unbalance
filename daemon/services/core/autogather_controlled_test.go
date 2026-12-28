@@ -12,17 +12,26 @@ import (
 	"unbalance/daemon/domain"
 )
 
-func newCoreForControlledTest() *Core {
+// newCoreForControlledBase must not be used directly by tests that start a
+// session: without a DataDir the marker would target the official plugin path.
+func newCoreForControlledBase() *Core {
 	c := newCoreForRealTest()
 	c.ctx.DryRun = false
 	return c
 }
 
-func newCoreForControlledMarkerTest(t *testing.T) *Core {
+// newCoreForControlledTest always isolates the session marker in a temp dir,
+// so tests never write to /boot/config/plugins/unbalanced.
+func newCoreForControlledTest(t *testing.T) *Core {
 	t.Helper()
-	c := newCoreForControlledTest()
+	c := newCoreForControlledBase()
 	c.ctx.DataDir = t.TempDir()
 	return c
+}
+
+func newCoreForControlledMarkerTest(t *testing.T) *Core {
+	t.Helper()
+	return newCoreForControlledTest(t)
 }
 
 func controlledMarkerExists(c *Core) bool {
@@ -92,7 +101,7 @@ func installControlledHooksDefault(showPath, target string, move uint64) func() 
 }
 
 func TestControlledRefusesDryRunTrue(t *testing.T) {
-	c := newCoreForControlledTest()
+	c := newCoreForControlledTest(t)
 	c.ctx.DryRun = true
 	_, err := c.StartAutoGatherControlled(domain.AutoGatherControlledStartRequest{Confirm: true, MaxShows: 3, MaxBytes: gib(50)})
 	if err == nil || !strings.Contains(err.Error(), "dry-run") {
@@ -101,7 +110,7 @@ func TestControlledRefusesDryRunTrue(t *testing.T) {
 }
 
 func TestControlledRefusesWithoutConfirmation(t *testing.T) {
-	c := newCoreForControlledTest()
+	c := newCoreForControlledTest(t)
 	_, err := c.StartAutoGatherControlled(domain.AutoGatherControlledStartRequest{Confirm: false, MaxShows: 3, MaxBytes: gib(50)})
 	if err == nil || !strings.Contains(err.Error(), "confirmation") {
 		t.Fatalf("expected confirmation refusal, err=%v", err)
@@ -157,7 +166,7 @@ func TestControlledCompletesOneShow(t *testing.T) {
 }
 
 func TestControlledMaxShowsEnforced(t *testing.T) {
-	c := newCoreForControlledTest()
+	c := newCoreForControlledTest(t)
 	showCount := 0
 	prevScan := autoGatherControlledScanHook
 	prevRefresh := autoGatherControlledRefreshHook
@@ -256,7 +265,7 @@ func TestControlledMaxShowsEnforced(t *testing.T) {
 }
 
 func TestControlledMaxBytesEnforced(t *testing.T) {
-	c := newCoreForControlledTest()
+	c := newCoreForControlledTest(t)
 	defer installControlledHooksDefault("data/media/tv/A", "disk1", gib(30))()
 	// maxBytes=25 GB, candidate requires 30 GB → must NOT execute.
 	_, err := c.StartAutoGatherControlled(domain.AutoGatherControlledStartRequest{Confirm: true, MaxShows: 10, MaxBytes: gib(25)})
@@ -280,7 +289,7 @@ func TestControlledMaxBytesEnforced(t *testing.T) {
 }
 
 func TestControlledMaxBytesCumulativeNeverExceeded(t *testing.T) {
-	c := newCoreForControlledTest()
+	c := newCoreForControlledTest(t)
 	defer func() {
 		autoGatherControlledScanHook = nil
 		autoGatherControlledRefreshHook = nil
@@ -349,7 +358,7 @@ func TestControlledMaxBytesCumulativeNeverExceeded(t *testing.T) {
 }
 
 func TestControlledSessionCompletesWhenNoCandidateFits(t *testing.T) {
-	c := newCoreForControlledTest()
+	c := newCoreForControlledTest(t)
 	defer installControlledHooksDefault("data/media/tv/A", "disk1", gib(60))()
 	// maxBytes=50 GB, only candidate is 60 GB → session completes cleanly.
 	_, err := c.StartAutoGatherControlled(domain.AutoGatherControlledStartRequest{Confirm: true, MaxShows: 10, MaxBytes: gib(50)})
@@ -367,7 +376,7 @@ func TestControlledSessionCompletesWhenNoCandidateFits(t *testing.T) {
 }
 
 func TestControlledStopBetweenShows(t *testing.T) {
-	c := newCoreForControlledTest()
+	c := newCoreForControlledTest(t)
 	iteration := int32(0)
 	prevScan := autoGatherControlledScanHook
 	prevRefresh := autoGatherControlledRefreshHook
@@ -497,7 +506,7 @@ func TestControlledStopDuringExecution(t *testing.T) {
 }
 
 func TestControlledVerificationFailureHalts(t *testing.T) {
-	c := newCoreForControlledTest()
+	c := newCoreForControlledTest(t)
 	defer installControlledHooksDefault("data/media/tv/A", "disk1", 100)()
 	autoGatherControlledVerifyHook = func(c *Core, sp, td string) domain.AutoGatherRealVerification {
 		return domain.AutoGatherRealVerification{Passed: false, Message: "data remains on other disks"}
@@ -518,7 +527,7 @@ func TestControlledVerificationFailureHalts(t *testing.T) {
 }
 
 func TestControlledExecutionFailureHalts(t *testing.T) {
-	c := newCoreForControlledTest()
+	c := newCoreForControlledTest(t)
 	defer installControlledHooksDefault("data/media/tv/A", "disk1", 100)()
 	autoGatherControlledExecuteHook = func(c *Core, plan *domain.Plan, tp string) gatherExecResult {
 		return gatherExecResult{outcome: gatherExecUncertain, reason: "rsync error"}
@@ -539,7 +548,7 @@ func TestControlledExecutionFailureHalts(t *testing.T) {
 }
 
 func TestControlledFingerprintChangeHalts(t *testing.T) {
-	c := newCoreForControlledTest()
+	c := newCoreForControlledTest(t)
 	defer installControlledHooksDefault("data/media/tv/A", "disk1", 100)()
 	callCount := int32(0)
 	autoGatherControlledCanonicalHook = func(c *Core, show domain.AutoGatherShow) domain.AutoGatherCanonicalPlanResult {
@@ -580,7 +589,7 @@ func TestControlledFingerprintChangeHalts(t *testing.T) {
 }
 
 func TestControlledStructuralPlanFailureHalts(t *testing.T) {
-	c := newCoreForControlledTest()
+	c := newCoreForControlledTest(t)
 	defer installControlledHooksDefault("data/media/tv/A", "disk1", 100)()
 	autoGatherControlledBuildPlanHook = func(c *Core, path string) (*domain.Plan, error) {
 		plan := stubRealCanonicalBundle(path, "disk1", 100).Plan
@@ -604,7 +613,7 @@ func TestControlledStructuralPlanFailureHalts(t *testing.T) {
 }
 
 func TestControlledPermissionWarningsDoNotBlock(t *testing.T) {
-	c := newCoreForControlledTest()
+	c := newCoreForControlledTest(t)
 	defer installControlledHooksDefault("data/media/tv/A", "disk1", 100)()
 	autoGatherControlledBuildPlanHook = func(c *Core, path string) (*domain.Plan, error) {
 		plan := stubRealCanonicalBundle(path, "disk1", 100).Plan
@@ -628,7 +637,7 @@ func TestControlledPermissionWarningsDoNotBlock(t *testing.T) {
 }
 
 func TestControlledBlocksDryRun(t *testing.T) {
-	c := newCoreForControlledTest()
+	c := newCoreForControlledTest(t)
 	defer installControlledHooksDefault("data/media/tv/A", "disk1", 100)()
 	// Slow the execution so we can attempt dry-run while controlled is running.
 	autoGatherControlledExecuteHook = func(c *Core, plan *domain.Plan, tp string) gatherExecResult {
@@ -651,7 +660,7 @@ func TestControlledBlocksDryRun(t *testing.T) {
 }
 
 func TestControlledBlocksStage3C(t *testing.T) {
-	c := newCoreForControlledTest()
+	c := newCoreForControlledTest(t)
 	defer installControlledHooksDefault("data/media/tv/A", "disk1", 100)()
 	autoGatherControlledExecuteHook = func(c *Core, plan *domain.Plan, tp string) gatherExecResult {
 		time.Sleep(200 * time.Millisecond)
@@ -671,7 +680,7 @@ func TestControlledBlocksStage3C(t *testing.T) {
 }
 
 func TestControlledBlocksManualGatherScatter(t *testing.T) {
-	c := newCoreForControlledTest()
+	c := newCoreForControlledTest(t)
 	defer installControlledHooksDefault("data/media/tv/A", "disk1", 100)()
 	autoGatherControlledExecuteHook = func(c *Core, plan *domain.Plan, tp string) gatherExecResult {
 		time.Sleep(200 * time.Millisecond)
@@ -691,7 +700,7 @@ func TestControlledBlocksManualGatherScatter(t *testing.T) {
 }
 
 func TestControlledBrowserRecovery(t *testing.T) {
-	c := newCoreForControlledTest()
+	c := newCoreForControlledTest(t)
 	defer installControlledHooksDefault("data/media/tv/A", "disk1", 100)()
 	autoGatherControlledExecuteHook = func(c *Core, plan *domain.Plan, tp string) gatherExecResult {
 		time.Sleep(200 * time.Millisecond)
@@ -715,7 +724,7 @@ func TestControlledBrowserRecovery(t *testing.T) {
 }
 
 func TestControlledDaemonRestartDoesNotResume(t *testing.T) {
-	c := newCoreForControlledTest()
+	c := newCoreForControlledTest(t)
 	// Simulate a "restarted" core with no controlled state.
 	state := c.GetAutoGatherControlledState()
 	if state.Phase != domain.AutoGatherControlledPhaseIdle {
@@ -758,7 +767,7 @@ func TestControlledInterruptedMarkerOnRestart(t *testing.T) {
 }
 
 func TestControlledFreshScanBetweenMoves(t *testing.T) {
-	c := newCoreForControlledTest()
+	c := newCoreForControlledTest(t)
 	scanCount := int32(0)
 	refreshCount := int32(0)
 	defer func() {
@@ -833,7 +842,7 @@ func TestControlledFreshScanBetweenMoves(t *testing.T) {
 }
 
 func TestControlledNoBatchParallelExecution(t *testing.T) {
-	c := newCoreForControlledTest()
+	c := newCoreForControlledTest(t)
 	maxConcurrent := int32(0)
 	current := int32(0)
 	defer func() {
@@ -895,7 +904,7 @@ func TestControlledNoBatchParallelExecution(t *testing.T) {
 }
 
 func TestControlledCannotStartTwice(t *testing.T) {
-	c := newCoreForControlledTest()
+	c := newCoreForControlledTest(t)
 	defer installControlledHooksDefault("data/media/tv/A", "disk1", 100)()
 	autoGatherControlledExecuteHook = func(c *Core, plan *domain.Plan, tp string) gatherExecResult {
 		time.Sleep(200 * time.Millisecond)
@@ -939,7 +948,7 @@ func TestControlledShutdownLeavesInterruptedMarker(t *testing.T) {
 		t.Fatal("loop completion after shutdown must not remove the marker")
 	}
 
-	c2 := newCoreForControlledTest()
+	c2 := newCoreForControlledTest(t)
 	c2.ctx.DataDir = c.ctx.DataDir
 	c2.RecoverAutoGatherControlledInterrupted()
 	state := c2.GetAutoGatherControlledState()
@@ -1040,7 +1049,7 @@ func TestControlledHardCrashMarkerRecovery(t *testing.T) {
 	}
 	c.writeAutoGatherControlledMarker()
 
-	c2 := newCoreForControlledTest()
+	c2 := newCoreForControlledTest(t)
 	c2.ctx.DataDir = c.ctx.DataDir
 	c2.RecoverAutoGatherControlledInterrupted()
 	state := c2.GetAutoGatherControlledState()
@@ -1225,7 +1234,7 @@ func TestControlledResetCompletedAllowsNewExplicitStart(t *testing.T) {
 }
 
 func TestControlledResetStoppedAndFailed(t *testing.T) {
-	c := newCoreForControlledTest()
+	c := newCoreForControlledTest(t)
 	c.autoGatherControlledRun = &domain.AutoGatherControlledState{
 		Phase:     domain.AutoGatherControlledPhaseStopped,
 		MaxShows:  3,
@@ -1277,7 +1286,7 @@ func TestControlledResetRefusesInterruptedAndActive(t *testing.T) {
 		t.Fatal("live rsync must still block acknowledgement")
 	}
 
-	c2 := newCoreForControlledTest()
+	c2 := newCoreForControlledTest(t)
 	c2.autoGatherControlledRun = &domain.AutoGatherControlledState{
 		Phase:     domain.AutoGatherControlledPhaseRunning,
 		SessionID: "active",
@@ -1289,7 +1298,7 @@ func TestControlledResetRefusesInterruptedAndActive(t *testing.T) {
 }
 
 func TestControlledResetDoesNotStartOperation(t *testing.T) {
-	c := newCoreForControlledTest()
+	c := newCoreForControlledTest(t)
 	execCalls := 0
 	defer installControlledHooksDefault("data/media/tv/A", "disk1", 100)()
 	prevExec := autoGatherControlledExecuteHook

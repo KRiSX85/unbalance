@@ -243,7 +243,7 @@ func TestCommandCompletedSamplesFinalLifetimeProgress(t *testing.T) {
 	}
 	command := &domain.Command{Size: 250}
 
-	c.commandCompleted(operation, command)
+	c.commandCompleted(operation, command, deletionOptions{})
 
 	if operation.BytesTransferred != 500 {
 		t.Fatalf("bytes transferred = %d, want 500", operation.BytesTransferred)

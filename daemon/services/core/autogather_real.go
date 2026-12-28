@@ -53,6 +53,10 @@ func (c *Core) PrepareAutoGatherReal(req domain.AutoGatherRealPrepareRequest) do
 		result.Error = err.Error()
 		return result
 	}
+	if reason := c.autoGatherArrayBusyReason(); reason != "" {
+		result.Error = "array is not ready for a real Auto Gather move: " + reason
+		return result
+	}
 
 	c.autoGatherMu.Lock()
 	if c.isAutoGatherRealExecutionBusyLocked() {
@@ -92,7 +96,14 @@ func (c *Core) PrepareAutoGatherReal(req domain.AutoGatherRealPrepareRequest) do
 	c.autoGatherRealState.GlobalDryRun = c.ctx.DryRun
 	c.autoGatherMu.Unlock()
 
-	c.state.Unraid = c.refreshUnraid()
+	freshUnraid, refreshErr := c.refreshUnraidStrict()
+	if refreshErr != nil {
+		reason := "unable to read array state: " + refreshErr.Error()
+		c.failAutoGatherRealPrepare(reason)
+		result.Error = reason
+		return result
+	}
+	c.state.Unraid = freshUnraid
 
 	bundle, cancelled := c.buildAutoGatherRealCanonicalBundle(showPath, req.Stage2RecommendedTarget, req.Stage2EstimatedMoveBytes)
 	if cancelled {
@@ -123,8 +134,19 @@ func (c *Core) PrepareAutoGatherReal(req domain.AutoGatherRealPrepareRequest) do
 		result.Error = err.Error()
 		return result
 	}
+	if pools := nonArraySourceDisks(bundle.Plan, targetPath); len(pools) > 0 {
+		reason := nonArraySourceReason(pools)
+		c.failAutoGatherRealPrepare(reason)
+		result.Error = reason
+		return result
+	}
+	if conflicts := planDestinationConflicts(bundle.Plan, targetPath); len(conflicts) > 0 {
+		reason := destinationConflictReason(conflicts)
+		c.failAutoGatherRealPrepare(reason)
+		result.Error = reason
+		return result
+	}
 
-	sourceDisks := sourceDisksFromGatherPlan(bundle.Plan, targetPath)
 	emptyFolders := c.emptyFolderOnlyDisksForShow(showPath)
 	permWarnings := gatherPlanPermissionWarnings(bundle.Plan)
 	blockingIssues := gatherPlanBlockingIssues(bundle.Plan, targetPath)
@@ -136,6 +158,14 @@ func (c *Core) PrepareAutoGatherReal(req domain.AutoGatherRealPrepareRequest) do
 		result.Error = fpErr.Error()
 		return result
 	}
+	// The source disks are those the target Bin's items transfer FROM. The
+	// fingerprint derives them from exactly the items EXECUTE will run, so
+	// the response, the stored preparation and the EXECUTE check agree.
+	sourceDisks := append([]string(nil), fingerprint.SourceDisks...)
+
+	// Advisory readiness is sampled outside the Auto Gather mutex: the gate
+	// reads array state files and /proc, which must not run under the lock.
+	readiness := c.AutoGatherArrayGate()
 
 	stage2Agrees := req.Stage2RecommendedTarget != "" &&
 		req.Stage2RecommendedTarget == targetDisk
@@ -196,9 +226,68 @@ func (c *Core) PrepareAutoGatherReal(req domain.AutoGatherRealPrepareRequest) do
 	c.autoGatherRealState.Verification = nil
 	c.autoGatherRealState.EndedAt = ""
 	c.autoGatherRealState.StoppedMessage = ""
+	c.applyAutoGatherRealExecutionPermissionLocked(&result, &readiness)
 
 	autoGatherRealLog("prepared show=%s target=%s id=%s", showPath, targetDisk, prepID)
 	return result
+}
+
+// applyAutoGatherRealExecutionPermissionLocked separates plan feasibility
+// (Executable, kept for API compatibility) from whether EXECUTE would be
+// accepted right now (CanExecuteNow, with the reasons when it would not).
+// readiness is a live array-gate sample taken outside the mutex; when it is
+// missing or busy, CanExecuteNow is false (fail closed). EXECUTE re-checks
+// every restriction independently; CanExecuteNow never authorises anything.
+func (c *Core) applyAutoGatherRealExecutionPermissionLocked(p *domain.AutoGatherRealPrepareResult, readiness *domain.AutoGatherArrayGate) {
+	if p == nil {
+		return
+	}
+	reasons := make([]string, 0)
+	if !p.Executable {
+		if len(p.Issues) > 0 {
+			reasons = append(reasons, p.Issues...)
+		} else {
+			reasons = append(reasons, "canonical Gather target has no executable items")
+		}
+	}
+	if c.ctx.DryRun {
+		reasons = append(reasons, "Global Dry Run is enabled")
+	}
+	switch {
+	case readiness == nil:
+		reasons = append(reasons, "array readiness has not been checked")
+	case readiness.Busy:
+		reason := readiness.Reason
+		if reason == "" {
+			reason = "array is busy"
+		}
+		reasons = append(reasons, "array is not ready: "+reason)
+	}
+	prepared := c.autoGatherRealPrepared
+	if prepared == nil || prepared.PreparationID != p.PreparationID || autoGatherRealPreparationExpired(prepared) {
+		reasons = append(reasons, "preparation has expired or is no longer current; prepare again")
+	}
+	if c.isAutoGatherRealExecutionBusyLocked() {
+		reasons = append(reasons, "Auto Gather real move is already executing")
+	}
+	if c.isAutoGatherDryRunActiveLocked() {
+		reasons = append(reasons, "Auto Gather dry-run is active")
+	}
+	if c.isAutoGatherControlledActiveLocked() {
+		reasons = append(reasons, "Controlled Auto Gather session is active")
+	}
+	if c.isAutoGatherControlledInterruptedLocked() {
+		reasons = append(reasons, "a previous controlled Auto Gather session was interrupted; acknowledge it first")
+	}
+	if c.state == nil || c.state.Status != common.OpNeutral {
+		reasons = append(reasons, "unbalanced is busy with another operation")
+	}
+	p.CanExecuteNow = len(reasons) == 0
+	if len(reasons) == 0 {
+		p.ExecutionBlockedReasons = nil
+	} else {
+		p.ExecutionBlockedReasons = reasons
+	}
 }
 
 func (c *Core) ExecuteAutoGatherReal(req domain.AutoGatherRealExecuteRequest) (domain.AutoGatherRealState, error) {
@@ -220,6 +309,10 @@ func (c *Core) ExecuteAutoGatherReal(req domain.AutoGatherRealExecuteRequest) (d
 	}
 	if strings.TrimSpace(req.PreparationID) == "" {
 		state.Error = "missing preparation token"
+		return state, fmt.Errorf("%s", state.Error)
+	}
+	if reason := c.autoGatherArrayBusyReason(); reason != "" {
+		state.Error = "array is not ready for a real Auto Gather move: " + reason
 		return state, fmt.Errorf("%s", state.Error)
 	}
 
@@ -331,10 +424,25 @@ func (c *Core) CancelAutoGatherRealPrepare() domain.AutoGatherRealState {
 }
 
 func (c *Core) GetAutoGatherRealState() domain.AutoGatherRealState {
+	readiness := c.sampleAutoGatherRealReadiness()
 	c.autoGatherMu.Lock()
 	defer c.autoGatherMu.Unlock()
 	c.expireAutoGatherRealPreparedIfNeededLocked()
-	return c.snapshotAutoGatherRealLocked()
+	return c.snapshotAutoGatherRealWithReadinessLocked(readiness)
+}
+
+// sampleAutoGatherRealReadiness reads the live array gate (array state,
+// parity, Mover) while a preparation exists. It must be called WITHOUT
+// autoGatherMu held.
+func (c *Core) sampleAutoGatherRealReadiness() *domain.AutoGatherArrayGate {
+	c.autoGatherMu.RLock()
+	prepared := c.autoGatherRealPrepared != nil
+	c.autoGatherMu.RUnlock()
+	if !prepared {
+		return nil
+	}
+	gate := c.AutoGatherArrayGate()
+	return &gate
 }
 
 func (c *Core) requestAutoGatherRealStop() {
@@ -349,7 +457,8 @@ func (c *Core) requestAutoGatherRealStop() {
 		}
 	}
 	c.autoGatherMu.Unlock()
-	c.stopped = true
+	// Not the generic Stop latch: only this session's own operation sees the
+	// request (runStopRequested), so an idle-session Stop affects nothing else.
 	if accepted {
 		autoGatherRealLog("stop requested")
 	}
@@ -378,7 +487,12 @@ func (c *Core) autoGatherRealExecuteAsync(prepared *domain.AutoGatherRealPrepare
 	}
 
 	c.setAutoGatherRealOperationPhase("revalidation")
-	c.state.Unraid = c.refreshUnraid()
+	freshUnraid, refreshErr := c.refreshUnraidStrict()
+	if refreshErr != nil {
+		c.finalizeAutoGatherRealFailed("unable to read array state during revalidation: " + refreshErr.Error())
+		return
+	}
+	c.state.Unraid = freshUnraid
 
 	bundle, cancelled := c.buildAutoGatherRealCanonicalBundle(prepared.ShowPath, prepared.Stage2Target, prepared.EstimatedMoveBytes)
 	if cancelled || c.autoGatherRealShouldStop() {
@@ -431,7 +545,16 @@ func (c *Core) autoGatherRealExecuteAsync(prepared *domain.AutoGatherRealPrepare
 	}
 
 	c.setAutoGatherRealOperationPhase("verification")
-	c.state.Unraid = c.refreshUnraid()
+	if verifyUnraid, verifyErr := c.refreshUnraidStrict(); verifyErr != nil {
+		c.finalizeAutoGatherRealCompleted(domain.AutoGatherRealVerification{
+			Passed:     false,
+			TargetDisk: targetDisk,
+			Message:    "verification could not run: unable to read array state: " + verifyErr.Error(),
+		})
+		return
+	} else {
+		c.state.Unraid = verifyUnraid
+	}
 	verification := c.verifyAutoGatherRealMove(prepared.ShowPath, targetDisk)
 	c.finalizeAutoGatherRealCompleted(verification)
 }
@@ -446,12 +569,21 @@ func (c *Core) validateAutoGatherRealExecutionGates(prepared *domain.AutoGatherR
 	if c.isAutoGatherDryRunActive() {
 		return fmt.Errorf("Auto Gather dry-run is active")
 	}
+	if reason := c.autoGatherArrayBusyReason(); reason != "" {
+		return fmt.Errorf("array is not ready for a real Auto Gather move: %s", reason)
+	}
 	if err := c.validateAutoGatherShowUnderLibrary(prepared.ShowPath); err != nil {
 		return err
 	}
 	vdisk := plan.VDisks[targetPath]
 	if vdisk == nil || vdisk.Bin == nil || len(vdisk.Bin.Items) == 0 {
 		return fmt.Errorf("canonical Gather target has no executable items")
+	}
+	if pools := nonArraySourceDisks(plan, targetPath); len(pools) > 0 {
+		return fmt.Errorf("%s", nonArraySourceReason(pools))
+	}
+	if conflicts := planDestinationConflicts(plan, targetPath); len(conflicts) > 0 {
+		return fmt.Errorf("%s", destinationConflictReason(conflicts))
 	}
 	name := diskNameFromMountPath(targetPath)
 	if !autogather.IsArrayDiskName(name) {
@@ -485,11 +617,9 @@ func (c *Core) executeGatherPlanRealSync(plan *domain.Plan, targetPath string) g
 	moveBytes := plan.VDisks[targetPath].Bin.Size
 
 	prevStatus := c.state.Status
+	c.clearStopLatchForAdmission()
 	c.state.Status = common.OpGatherMove
 	c.autoGatherRealExec = true
-	if !c.autoGatherRealShouldStop() {
-		c.stopped = false
-	}
 	defer func() {
 		c.autoGatherRealExec = false
 		if c.isAutoGatherRealExecutionBusy() {
@@ -503,8 +633,9 @@ func (c *Core) executeGatherPlanRealSync(plan *domain.Plan, targetPath string) g
 		return gatherExecResult{outcome: gatherExecCancelled, reason: "stop requested before execution"}
 	}
 
-	c.state.Operation = c.createGatherOperation(*plan)
-	op := c.state.Operation
+	// Keep the operation local until it is cleared to run: a refused one must
+	// not be left visible as the active operation.
+	op := c.createGatherOperation(*plan)
 	if op == nil {
 		return gatherExecResult{outcome: gatherExecUncertain, reason: "gather operation was not created"}
 	}
@@ -517,7 +648,11 @@ func (c *Core) executeGatherPlanRealSync(plan *domain.Plan, targetPath string) g
 	if len(op.Commands) == 0 {
 		return gatherExecResult{outcome: gatherExecUncertain, reason: "gather operation has no commands"}
 	}
+	if err := admitDestinationMount(op, targetPath); err != nil {
+		return gatherExecResult{outcome: gatherExecUncertain, reason: "destination disk mount cannot be confirmed: " + err.Error()}
+	}
 
+	c.state.Operation = op
 	c.runOperation("Move")
 	return classifyGatherRealResult(op, moveBytes, c.autoGatherRealShouldStop())
 }
@@ -534,7 +669,19 @@ func classifyGatherRealResult(op *domain.Operation, moveBytes uint64, stopReques
 		case common.CmdFlagged:
 			return gatherExecResult{outcome: gatherExecUncertain, reason: cmd.Reason}
 		case common.CmdStopped:
-			return gatherExecResult{outcome: gatherExecCancelled, reason: "stopped by the user"}
+			// commandInterrupted marks every interrupted command as Stopped,
+			// including genuine rsync failures (e.g. exit 11/12, unsafe path).
+			// Only a requested stop is a cancellation; anything else is a failure
+			// and must carry the rsync reason. Callers still check their own
+			// stop flags first (Stage 3D uses its controlled stop flag).
+			if stopRequested {
+				return gatherExecResult{outcome: gatherExecCancelled, reason: "stopped by the user"}
+			}
+			reason := strings.TrimSpace(cmd.Reason)
+			if reason == "" {
+				reason = "rsync command did not complete"
+			}
+			return gatherExecResult{outcome: gatherExecUncertain, reason: "rsync command failed: " + reason}
 		}
 	}
 	if stopRequested {
@@ -642,23 +789,30 @@ func (c *Core) validateAutoGatherShowUnderLibrary(showPath string) error {
 	return nil
 }
 
-func sourceDisksFromGatherPlan(plan *domain.Plan, targetPath string) []string {
+// nonArraySourceDisks returns the sorted unique names of non-array mounts
+// (cache and other pools) that would be rsync sources for the target Bin.
+// Auto Gather must never move pool-resident data itself: that is Mover's job,
+// and doing it concurrently with Mover or an import risks deleting files that
+// are still being written.
+func nonArraySourceDisks(plan *domain.Plan, targetPath string) []string {
 	if plan == nil {
 		return nil
 	}
+	vdisk := plan.VDisks[targetPath]
+	if vdisk == nil || vdisk.Bin == nil {
+		return nil
+	}
 	set := map[string]struct{}{}
-	for _, vdisk := range plan.VDisks {
-		if vdisk == nil || vdisk.Path == targetPath || vdisk.Bin == nil {
+	for _, item := range vdisk.Bin.Items {
+		if item == nil {
 			continue
 		}
-		for _, item := range vdisk.Bin.Items {
-			if item == nil {
-				continue
+		name := diskNameFromMountPath(item.Location)
+		if !autogather.IsArrayDiskName(name) {
+			if name == "" {
+				name = item.Location
 			}
-			name := diskNameFromMountPath(item.Location)
-			if autogather.IsArrayDiskName(name) {
-				set[name] = struct{}{}
-			}
+			set[name] = struct{}{}
 		}
 	}
 	out := make([]string, 0, len(set))
@@ -667,6 +821,10 @@ func sourceDisksFromGatherPlan(plan *domain.Plan, targetPath string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func nonArraySourceReason(pools []string) string {
+	return fmt.Sprintf("show has content on %s; waiting for Mover (Auto Gather only moves data between array disks)", strings.Join(pools, ", "))
 }
 
 // buildAutoGatherRealPlanFingerprint derives a deterministic identity for the
@@ -997,12 +1155,19 @@ func (c *Core) ensureAutoGatherRealStateLocked() {
 }
 
 func (c *Core) snapshotAutoGatherRealLocked() domain.AutoGatherRealState {
+	return c.snapshotAutoGatherRealWithReadinessLocked(nil)
+}
+
+// snapshotAutoGatherRealWithReadinessLocked is the status snapshot; without a
+// readiness sample the prepared move reports canExecuteNow=false.
+func (c *Core) snapshotAutoGatherRealWithReadinessLocked(readiness *domain.AutoGatherArrayGate) domain.AutoGatherRealState {
 	c.ensureAutoGatherRealStateLocked()
 	snap := *c.autoGatherRealState
 	snap.GlobalDryRun = c.ctx.DryRun
 	if snap.Prepared != nil {
 		prepared := *snap.Prepared
 		prepared.GlobalDryRun = c.ctx.DryRun
+		c.applyAutoGatherRealExecutionPermissionLocked(&prepared, readiness)
 		snap.Prepared = &prepared
 	}
 	return snap

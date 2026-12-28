@@ -1,6 +1,10 @@
 package domain
 
-import "github.com/cskr/pubsub"
+import (
+	"net/netip"
+
+	"github.com/cskr/pubsub"
+)
 
 type Context struct {
 	Config
@@ -9,5 +13,11 @@ type Context struct {
 	LogsDir string
 	DataDir string
 	Paths   RuntimePaths
-	Hub     *pubsub.PubSub
+	// SetupCodeFile is where the daemon writes the one-time code that
+	// authorizes setting the first password.
+	SetupCodeFile string
+	// TrustedProxies lists the reverse proxies whose forwarded headers are
+	// honored. Empty means none.
+	TrustedProxies []netip.Prefix
+	Hub            *pubsub.PubSub
 }

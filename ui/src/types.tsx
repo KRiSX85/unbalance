@@ -163,7 +163,11 @@ export interface AutoGatherRealPrepareResult {
   estimatedMoveBytes?: number;
   targetFreeBytes?: number;
   projectedTargetFreeBytes?: number;
+  /** Plan feasibility only (the target has items to move). */
   executable: boolean;
+  /** Whether EXECUTE would currently be accepted; advisory, the server re-checks. */
+  canExecuteNow?: boolean;
+  executionBlockedReasons?: string[];
   issues?: string[];
   permissionWarnings?: AutoGatherRealPermissionWarnings;
   emptyFolderOnlyDisks?: string[];
@@ -248,6 +252,7 @@ export interface AutoGatherControlledState {
   requiresAcknowledgement?: boolean;
   canAcknowledge?: boolean;
   trigger?: string;
+  endReason?: string;
   libraryRevision?: number;
   librarySummary?: AutoGatherLibrarySummary;
 }
@@ -295,6 +300,7 @@ export interface AuthStatus {
   authenticated: boolean;
   username: string;
   csrfToken: string;
+  setupCodeElsewhere?: boolean;
 }
 
 export interface Unraid {
@@ -344,6 +350,10 @@ export interface Command {
   transferred: number;
   status: CommandStatus;
   reason: string;
+  /** Source entries removed by verified deletion (Move operations). */
+  removed?: number;
+  /** Source entries kept because they could not be verified at the destination. */
+  retained?: number;
 }
 
 export interface Operation {

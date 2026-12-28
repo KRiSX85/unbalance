@@ -23,27 +23,6 @@ import (
 	web "unbalance/ui"
 )
 
-var upgrader = websocket.Upgrader{
-	ReadBufferSize:  1024,
-	WriteBufferSize: 1024,
-	// Reject browsers that don't send Origin and any cross-host upgrade
-	// attempt regardless of the auth state. We only compare hosts (not
-	// schemes) so a TLS-terminating reverse proxy that strips the scheme
-	// still works; the per-request validateWebsocketRequest check in auth.go
-	// is what enforces session+CSRF when auth is enabled.
-	CheckOrigin: func(r *http.Request) bool {
-		origin := r.Header.Get("Origin")
-		if origin == "" {
-			return false
-		}
-		u, err := url.Parse(origin)
-		if err != nil || u.Host == "" {
-			return false
-		}
-		return strings.EqualFold(u.Host, r.Host)
-	},
-}
-
 type Server struct {
 	ctx           *domain.Context
 	core          *core.Core
@@ -56,15 +35,24 @@ type Server struct {
 	sessionMu     sync.Mutex
 	limiter       map[string]loginAttempt
 	limiterMu     sync.Mutex
+
+	// setupMu guards the setup code and serializes password setup.
+	setupMu       sync.Mutex
+	setupCode     string
+	setupFailures int
+
+	// savePasswordHash stores a new password hash in the plugin's settings.
+	savePasswordHash func(hash string) error
 }
 
 func Create(ctx *domain.Context, core *core.Core) *Server {
 	return &Server{
-		ctx:           ctx,
-		core:          core,
-		broadcastChan: ctx.Hub.Sub("socket:broadcast"),
-		sessions:      newSessionStore(),
-		limiter:       newLoginLimiter(),
+		ctx:              ctx,
+		core:             core,
+		broadcastChan:    ctx.Hub.Sub("socket:broadcast"),
+		sessions:         newSessionStore(),
+		limiter:          newLoginLimiter(),
+		savePasswordHash: core.SetAuth,
 	}
 }
 
@@ -73,19 +61,42 @@ func (s *Server) Start() error {
 		logger.Yellow("unable to load auth sessions: %s", err)
 	}
 
-	s.engine = echo.New()
+	s.prepareSetupCode()
 
-	s.engine.HideBanner = true
+	s.engine = s.routes()
 
-	s.engine.Use(middleware.Recover())
-	s.engine.Use(middleware.CORS())
-	s.engine.Use(middleware.GzipWithConfig(middleware.GzipConfig{
+	port := fmt.Sprintf(":%s", s.ctx.Port)
+	go func() {
+		err := s.engine.Start(port)
+		if err != nil {
+			logger.Red("unable to start http server: %s", err)
+			os.Exit(1)
+		}
+	}()
+
+	go s.onBroadcast()
+	go s.pruneSessions()
+
+	logger.Blue("started service server (listening http on %s) ...", port)
+
+	return nil
+}
+
+// routes builds the HTTP handler: the embedded page, the websocket and the
+// API. The page and the API share an origin, so no CORS headers are sent.
+func (s *Server) routes() *echo.Echo {
+	e := echo.New()
+
+	e.HideBanner = true
+
+	e.Use(middleware.Recover())
+	e.Use(middleware.GzipWithConfig(middleware.GzipConfig{
 		Skipper: skipGzipForWebsocket,
 	}))
-	// s.engine.Use(middleware.Logger())
+	// e.Use(middleware.Logger())
 
 	// serves index.html and favicon related assets on the root path (coming from public folder, built into dist folder)
-	s.engine.Use(middleware.StaticWithConfig(middleware.StaticConfig{
+	e.Use(middleware.StaticWithConfig(middleware.StaticConfig{
 		Root:       "dist",       // This is the path to your SPA build folder, the folder that is created from running "npm build"
 		Index:      "index.html", // This is the default html page for your SPA
 		Browse:     false,
@@ -94,17 +105,17 @@ func (s *Server) Start() error {
 		Skipper:    skipStaticForAPIAndWebsocket,
 	}))
 
-	s.engine.GET("/assets/*", echo.WrapHandler(assetsHandler(web.Dist)))
+	e.GET("/assets/*", echo.WrapHandler(assetsHandler(web.Dist)))
 
-	s.engine.GET("/ws", s.wsHandler)
+	e.GET("/ws", s.wsHandler)
 
-	api := s.engine.Group(common.APIEndpoint)
+	api := e.Group(common.APIEndpoint)
 	api.GET("/auth/status", s.authStatus)
 	api.POST("/auth/login", s.login)
 	api.POST("/auth/setup", s.setup)
 	api.POST("/auth/logout", s.logout, s.requireAuth, s.requireCSRF)
 
-	protected := s.engine.Group(common.APIEndpoint, s.requireAuth)
+	protected := e.Group(common.APIEndpoint, s.requireAuth)
 	protected.GET("/config", s.getConfig)
 	protected.GET("/state", s.getState)
 	protected.GET("/storage", s.getStorage)
@@ -131,6 +142,7 @@ func (s *Server) Start() error {
 	protected.POST("/auto-gather/controlled/acknowledge", s.autoGatherControlledAcknowledge, s.requireCSRF)
 	protected.GET("/auto-gather/controlled/status", s.autoGatherControlledStatus)
 	protected.GET("/auto-gather/schedule", s.autoGatherScheduleGet)
+	protected.GET("/auto-gather/array-gate", s.autoGatherArrayGate)
 	protected.PUT("/auto-gather/schedule", s.autoGatherScheduleSet, s.requireCSRF)
 	protected.GET("/logs", s.getLog)
 	protected.PUT("/config/dryRun", s.toggleDryRun, s.requireCSRF)
@@ -143,21 +155,7 @@ func (s *Server) Start() error {
 	protected.PUT("/config/logLines", s.setLogLines, s.requireCSRF)
 	protected.PUT("/config/tvLibraryPath", s.setTvLibraryPath, s.requireCSRF)
 
-	port := fmt.Sprintf(":%s", s.ctx.Port)
-	go func() {
-		err := s.engine.Start(port)
-		if err != nil {
-			logger.Red("unable to start http server: %s", err)
-			os.Exit(1)
-		}
-	}()
-
-	go s.onBroadcast()
-	go s.pruneSessions()
-
-	logger.Blue("started service server (listening http on %s) ...", port)
-
-	return nil
+	return e
 }
 
 func assetsHandler(content embed.FS) http.Handler {
@@ -233,6 +231,11 @@ func (s *Server) wsHandler(c echo.Context) error {
 		sessionID = cookie.Value
 	}
 
+	upgrader := websocket.Upgrader{
+		ReadBufferSize:  1024,
+		WriteBufferSize: 1024,
+		CheckOrigin:     s.checkOrigin,
+	}
 	conn, err := upgrader.Upgrade(c.Response(), c.Request(), nil)
 	if err != nil {
 		logger.Red("unable to upgrade websocket: %s", err)
@@ -477,6 +480,12 @@ func (s *Server) autoGatherControlledAcknowledge(c echo.Context) error {
 
 func (s *Server) autoGatherControlledStatus(c echo.Context) error {
 	return c.JSON(200, s.core.GetAutoGatherControlledState())
+}
+
+// autoGatherArrayGate is read-only: it reports whether real Auto Gather work
+// would be allowed right now (array, parity, disk health, Mover).
+func (s *Server) autoGatherArrayGate(c echo.Context) error {
+	return c.JSON(200, s.core.AutoGatherArrayGate())
 }
 
 func (s *Server) autoGatherScheduleGet(c echo.Context) error {

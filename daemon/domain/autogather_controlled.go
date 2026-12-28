@@ -87,6 +87,9 @@ type AutoGatherControlledState struct {
 	CanAcknowledge          bool                             `json:"canAcknowledge,omitempty"`
 	// Trigger is "manual" or "scheduled" for the active/last session.
 	Trigger string `json:"trigger,omitempty"`
+	// EndReason explains a clean early end that is not a failure, e.g. the
+	// array became busy (parity activity, unhealthy disk, Mover) between shows.
+	EndReason string `json:"endReason,omitempty"`
 	// LibraryRevision/LibrarySummary are compact presentation hints. The
 	// full Stage 1+2 dataset is never included in controlled/status; the
 	// browser fetches it separately when the revision changes.

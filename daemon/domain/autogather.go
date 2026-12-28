@@ -212,6 +212,9 @@ type AutoGatherRealPrepareResult struct {
 	EstimatedMoveBytes        uint64   `json:"estimatedMoveBytes,omitempty"`
 	TargetFreeBytes           uint64   `json:"targetFreeBytes,omitempty"`
 	ProjectedTargetFreeBytes  uint64   `json:"projectedTargetFreeBytes,omitempty"`
+	// Executable reports plan feasibility only: the canonical target Bin has
+	// items to transfer. It does not mean EXECUTE is currently allowed; see
+	// CanExecuteNow. Kept unchanged for API compatibility.
 	Executable                bool     `json:"executable"`
 	Issues                    []string `json:"issues,omitempty"`
 	PermissionWarnings        *AutoGatherRealPermissionWarnings `json:"permissionWarnings,omitempty"`
@@ -220,6 +223,13 @@ type AutoGatherRealPrepareResult struct {
 	GlobalDryRun              bool     `json:"globalDryRun"`
 	Error                     string   `json:"error,omitempty"`
 	PlanFingerprint           *AutoGatherRealPlanFingerprint `json:"planFingerprint,omitempty"`
+	// CanExecuteNow is true only when the plan is feasible AND nothing
+	// currently known would make EXECUTE refuse (Global Dry Run, another
+	// Auto Gather activity, an interrupted session, a busy daemon, an
+	// expired preparation). Advisory: EXECUTE re-checks every restriction,
+	// including the live array gate, independently.
+	CanExecuteNow             bool     `json:"canExecuteNow"`
+	ExecutionBlockedReasons   []string `json:"executionBlockedReasons,omitempty"`
 }
 
 // AutoGatherRealPermissionWarnings surfaces legacy Gather planner permission

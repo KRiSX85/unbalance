@@ -6,6 +6,7 @@ import { Label } from '@/components/ui/label';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 
 import { Api } from '~/api';
+import { ArrayGateIndicator } from '~/shared/array-gate/array-gate-indicator';
 import { AutoGatherScheduleStatus } from '~/types';
 import { bytesFromDecimalGB, formatByteBoundAsGB } from '~/helpers/units';
 import {
@@ -164,6 +165,8 @@ export const Schedule: React.FunctionComponent = () => {
         Automatically starts Controlled Auto Gather at configured server-local
         times. Times use the Unraid server clock — not your browser timezone.
       </p>
+
+      <ArrayGateIndicator />
 
       {status && (
         <div className="rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/40 p-3 text-sm space-y-1">

@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"time"
 
 	"github.com/labstack/echo/v4"
 
+	"unbalance/daemon/lib"
 	"unbalance/daemon/logger"
 )
 
@@ -47,6 +49,10 @@ type authStatus struct {
 	Authenticated bool   `json:"authenticated"`
 	Username      string `json:"username"`
 	CSRFToken     string `json:"csrfToken"`
+	// SetupCodeElsewhere tells the setup screen that the code is not at the
+	// official location, which the settings page shows. The path itself is only
+	// in the log, because this status needs no login.
+	SetupCodeElsewhere bool `json:"setupCodeElsewhere,omitempty"`
 }
 
 func (s *Server) authConfigured() bool {
@@ -72,6 +78,8 @@ func (s *Server) authStatus(c echo.Context) error {
 		Authenticated: ok,
 		Username:      username,
 		CSRFToken:     csrfToken,
+
+		SetupCodeElsewhere: s.authRequired() && !s.authConfigured() && !s.setupCodeIsOfficial(),
 	})
 }
 
@@ -125,7 +133,7 @@ func (s *Server) login(c echo.Context) error {
 			logger.Red("unable to re-hash auth password: %s", err)
 			return echo.NewHTTPError(http.StatusInternalServerError, "unable to upgrade password")
 		}
-		if err := s.core.SetAuth(upgradedHash); err != nil {
+		if err := s.savePasswordHash(upgradedHash); err != nil {
 			logger.Red("unable to persist upgraded auth password: %s", err)
 			return echo.NewHTTPError(http.StatusInternalServerError, "unable to upgrade password")
 		}
@@ -160,8 +168,12 @@ func (s *Server) logout(c echo.Context) error {
 	})
 }
 
+// setup sets the first password. It requires the one-time code that the
+// daemon wrote to its setup code file, so only someone who can read that
+// file, or the plugin's settings page, can claim the server.
 func (s *Server) setup(c echo.Context) error {
 	var payload struct {
+		Code     string `json:"code"`
 		Password string `json:"password"`
 	}
 
@@ -173,8 +185,26 @@ func (s *Server) setup(c echo.Context) error {
 		return echo.NewHTTPError(http.StatusBadRequest, "authentication is disabled")
 	}
 
+	s.setupMu.Lock()
+	defer s.setupMu.Unlock()
+
 	if s.authConfigured() {
 		return echo.NewHTTPError(http.StatusConflict, "authentication is already configured")
+	}
+
+	clientKey := clientKey(c)
+	if err := s.checkLoginThrottle(clientKey); err != nil {
+		return err
+	}
+
+	if !s.setupCodeMatchesLocked(payload.Code) {
+		s.recordLoginFailure(clientKey)
+		s.setupFailures++
+		if s.setupFailures >= maxSetupFailures {
+			logger.Yellow("%d wrong setup codes: replacing the setup code", s.setupFailures)
+			s.replaceSetupCodeLocked()
+		}
+		return echo.NewHTTPError(http.StatusForbidden, "invalid setup code")
 	}
 
 	if err := validatePassword(payload.Password); err != nil {
@@ -187,12 +217,14 @@ func (s *Server) setup(c echo.Context) error {
 		return echo.NewHTTPError(http.StatusInternalServerError, "unable to save password")
 	}
 
-	if err := s.core.SetAuth(hash); err != nil {
+	if err := s.savePasswordHash(hash); err != nil {
 		logger.Red("unable to persist auth credentials: %s", err)
 		return echo.NewHTTPError(http.StatusInternalServerError, "unable to persist password")
 	}
 
 	s.ctx.AuthPassword = hash
+	s.clearLoginFailures(clientKey)
+	s.removeSetupCodeLocked()
 	s.clearAllSessions()
 
 	sess, err := s.createSession(c, s.ctx.AuthUsername)
@@ -257,34 +289,62 @@ func (s *Server) validateWebsocketRequest(c echo.Context) error {
 	}
 
 	if !s.authConfigured() {
+		s.logWebsocketAuthRejection(c, "authentication setup is incomplete", nil)
 		return echo.NewHTTPError(http.StatusUnauthorized, "authentication setup is incomplete")
 	}
 
-	allowedOrigin := "http://" + c.Request().Host
-	if c.IsTLS() {
-		allowedOrigin = "https://" + c.Request().Host
-	}
+	allowedOrigin := s.externalOrigin(c.Request())
 
 	origin := c.Request().Header.Get("Origin")
 	if origin == "" {
+		s.logWebsocketAuthRejection(c, "missing websocket origin", nil)
 		return echo.NewHTTPError(http.StatusForbidden, "missing websocket origin")
 	}
 
 	if origin != allowedOrigin {
+		s.logWebsocketAuthRejection(c, "invalid websocket origin", nil)
 		return echo.NewHTTPError(http.StatusForbidden, "invalid websocket origin")
 	}
 
 	info, ok := s.currentSession(c)
 	if !ok {
+		s.logWebsocketAuthRejection(c, "authentication required", nil)
 		return echo.NewHTTPError(http.StatusUnauthorized, "authentication required")
 	}
 
 	token := c.QueryParam("csrf")
 	if token == "" || token != info.CSRF {
+		s.logWebsocketAuthRejection(c, "invalid websocket csrf token", &info)
 		return echo.NewHTTPError(http.StatusForbidden, "invalid websocket csrf token")
 	}
 
 	return nil
+}
+
+func (s *Server) logWebsocketAuthRejection(c echo.Context, reason string, info *session) {
+	req := c.Request()
+
+	_, cookieErr := c.Cookie(sessionCookieName)
+	token := c.QueryParam("csrf")
+	csrfMatches := false
+	if info != nil {
+		csrfMatches = token != "" && token == info.CSRF
+	}
+
+	logger.Yellow(
+		"rejected websocket auth: reason=%q origin=%q allowedOrigin=%q host=%q forwardedHost=%q forwardedProto=%q forwarded=%q remoteAddr=%q sessionCookie=%t csrfPresent=%t csrfMatches=%t",
+		reason,
+		req.Header.Get("Origin"),
+		s.externalOrigin(req),
+		req.Host,
+		req.Header.Get("X-Forwarded-Host"),
+		req.Header.Get("X-Forwarded-Proto"),
+		req.Header.Get("Forwarded"),
+		req.RemoteAddr,
+		cookieErr == nil,
+		token != "",
+		csrfMatches,
+	)
 }
 
 func (s *Server) currentSession(c echo.Context) (session, bool) {
@@ -355,7 +415,7 @@ func (s *Server) createSession(c echo.Context, username string) (session, error)
 		Expires:  expiry,
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
-		Secure:   c.IsTLS(),
+		Secure:   s.externalSecure(c.Request()),
 	})
 
 	return sess, nil
@@ -385,7 +445,7 @@ func (s *Server) clearSession(c echo.Context) {
 		MaxAge:   -1,
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
-		Secure:   c.IsTLS(),
+		Secure:   s.externalSecure(c.Request()),
 	})
 }
 
@@ -556,13 +616,17 @@ func newLoginLimiter() map[string]loginAttempt {
 	return make(map[string]loginAttempt)
 }
 
+// clientKey names the client for the login throttle: the address of the
+// connection's peer. Forwarded headers are ignored because any client can
+// set them. Behind a reverse proxy every client therefore shares the proxy's
+// address and its throttle.
 func clientKey(c echo.Context) string {
-	ip := c.RealIP()
-	if ip == "" {
-		ip = c.Request().RemoteAddr
+	addr := c.Request().RemoteAddr
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		return host
 	}
 
-	return ip
+	return addr
 }
 
 func (s *Server) sessionFile() (string, error) {
@@ -618,31 +682,12 @@ func (s *Server) saveSessionsLocked() error {
 	if err != nil {
 		return err
 	}
-	tmpName := location + ".tmp"
-
-	file, err := os.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	data, err := json.Marshal(sessionStore{
+		Items:       s.sessions,
+		LastEnabled: s.authRequired(),
+	})
 	if err != nil {
 		return err
 	}
-
-	store := sessionStore{
-		Items:       s.sessions,
-		LastEnabled: s.authRequired(),
-	}
-
-	encoder := json.NewEncoder(file)
-	if err := encoder.Encode(store); err != nil {
-		_ = file.Close()
-		return err
-	}
-
-	if err := file.Close(); err != nil {
-		return err
-	}
-
-	if err := os.Rename(tmpName, location); err != nil {
-		return err
-	}
-
-	return os.Chmod(location, 0o600)
+	return lib.WriteAuthFile(location, append(data, '\n'))
 }

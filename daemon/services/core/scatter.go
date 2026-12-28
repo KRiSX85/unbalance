@@ -190,6 +190,7 @@ func (c *Core) scatterMove(planID string) {
 		return
 	}
 
+	c.clearStopLatchForAdmission()
 	c.state.Status = common.OpScatterMove
 	c.state.Unraid = c.refreshUnraid()
 	c.state.Operation = c.createScatterOperation(plan)
@@ -205,6 +206,7 @@ func (c *Core) scatterCopy(planID string) {
 		return
 	}
 
+	c.clearStopLatchForAdmission()
 	c.state.Status = common.OpScatterCopy
 	c.state.Unraid = c.refreshUnraid()
 	c.state.Operation = c.createScatterOperation(plan)
@@ -273,7 +275,13 @@ func (c *Core) scatterValidate(operationID string) {
 		c.publishOperationError("unable to start scatter validate: %s", err)
 		return
 	}
+	if reason := c.historyActionBlockedReason("Scatter Validate", operation); reason != "" {
+		logger.Yellow("scatterValidate: %s", reason)
+		c.publishOperationError("unable to start scatter validate: %s", reason)
+		return
+	}
 
+	c.clearStopLatchForAdmission()
 	c.state.Status = common.OpScatterValidate
 	c.state.Unraid = c.refreshUnraid()
 	c.state.Operation = c.createScatterValidateOperation(operation)

@@ -158,100 +158,95 @@ func TestValidateCommandForExecutionRequiresAllowedRoots(t *testing.T) {
 	}
 }
 
-func TestRemoveTransferredSourceRemovesOnlyValidatedSource(t *testing.T) {
+func TestVerifiedRemoveSourceRemovesOnlyVerifiedSource(t *testing.T) {
 	tmp := t.TempDir()
 	srcRoot := filepath.Join(tmp, "disk1")
 	dstRoot := filepath.Join(tmp, "disk2")
 	entry := filepath.Join("share", "movie")
+	writeMirroredFile(t, srcRoot, dstRoot, filepath.Join(entry, "file.mkv"), "same")
 
+	result, err := removeWithSnapshot(t, &domain.Command{Src: srcRoot, Dst: dstRoot, Entry: entry}, deletionOptions{PruneParents: true})
+	if err != nil || !result.Complete() {
+		t.Fatalf("err=%v result=%+v", err, result)
+	}
+	if _, err := os.Stat(filepath.Join(srcRoot, entry)); !os.IsNotExist(err) {
+		t.Fatalf("source still exists or unexpected stat error: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dstRoot, entry, "file.mkv")); err != nil {
+		t.Fatalf("destination should remain: %s", err)
+	}
+	if len(result.Pruned) != 0 {
+		t.Fatalf("top-level share parent should not be pruned, got %v", result.Pruned)
+	}
+}
+
+func TestVerifiedRemoveSourceRetainsWhenDestinationDiffers(t *testing.T) {
+	// The historical code deleted here because the destination path existed.
+	tmp := t.TempDir()
+	srcRoot := filepath.Join(tmp, "disk1")
+	dstRoot := filepath.Join(tmp, "disk2")
+	entry := filepath.Join("share", "movie")
 	mustMkdirAll(t, filepath.Join(srcRoot, entry))
 	mustWriteFile(t, filepath.Join(srcRoot, entry, "file.mkv"), "source")
 	mustMkdirAll(t, filepath.Join(dstRoot, entry))
 	mustWriteFile(t, filepath.Join(dstRoot, entry, "file.mkv"), "dest")
 
-	removed, pruned, err := removeTransferredSource(&domain.Command{
-		Src:   srcRoot,
-		Dst:   dstRoot,
-		Entry: entry,
-	}, true)
+	result, err := removeWithSnapshot(t, &domain.Command{Src: srcRoot, Dst: dstRoot, Entry: entry}, deletionOptions{})
 	if err != nil {
-		t.Fatalf("removeTransferredSource returned error: %s", err)
+		t.Fatal(err)
 	}
-
-	if removed != filepath.Join(srcRoot, entry) {
-		t.Fatalf("removed = %q", removed)
+	if result.Complete() || len(result.Removed) != 0 {
+		t.Fatalf("differing destination must retain the source: %+v", result)
 	}
-
-	if _, err := os.Stat(filepath.Join(srcRoot, entry)); !os.IsNotExist(err) {
-		t.Fatalf("source still exists or unexpected stat error: %v", err)
-	}
-
-	if _, err := os.Stat(filepath.Join(dstRoot, entry)); err != nil {
-		t.Fatalf("destination should remain: %s", err)
-	}
-
-	if len(pruned) != 0 {
-		t.Fatalf("top-level share parent should not be pruned, got %v", pruned)
+	if _, err := os.Stat(filepath.Join(srcRoot, entry, "file.mkv")); err != nil {
+		t.Fatalf("source must remain: %s", err)
 	}
 }
 
-func TestRemoveTransferredSourcePrunesNestedEmptyParents(t *testing.T) {
+func TestVerifiedRemoveSourcePrunesNestedEmptyParents(t *testing.T) {
 	tmp := t.TempDir()
 	srcRoot := filepath.Join(tmp, "disk1")
 	dstRoot := filepath.Join(tmp, "disk2")
 	entry := filepath.Join("share", "show", "season", "episode.mkv")
+	writeMirroredFile(t, srcRoot, dstRoot, entry, "same")
 
-	mustMkdirAll(t, filepath.Dir(filepath.Join(srcRoot, entry)))
-	mustWriteFile(t, filepath.Join(srcRoot, entry), "source")
-	mustMkdirAll(t, filepath.Dir(filepath.Join(dstRoot, entry)))
-	mustWriteFile(t, filepath.Join(dstRoot, entry), "dest")
-
-	_, pruned, err := removeTransferredSource(&domain.Command{
-		Src:   srcRoot,
-		Dst:   dstRoot,
-		Entry: entry,
-	}, true)
-	if err != nil {
-		t.Fatalf("removeTransferredSource returned error: %s", err)
+	result, err := removeWithSnapshot(t, &domain.Command{Src: srcRoot, Dst: dstRoot, Entry: entry}, deletionOptions{PruneParents: true})
+	if err != nil || !result.Complete() {
+		t.Fatalf("err=%v result=%+v", err, result)
 	}
-
-	if len(pruned) == 0 {
+	if len(result.Pruned) == 0 {
 		t.Fatalf("expected nested empty parents to be pruned")
 	}
-
 	if _, err := os.Stat(filepath.Join(srcRoot, "share")); err != nil {
 		t.Fatalf("share boundary should remain: %s", err)
 	}
 }
 
-func TestRemoveTransferredSourceRefusesMissingDestination(t *testing.T) {
+func TestVerifiedRemoveSourceRetainsWhenDestinationMissing(t *testing.T) {
 	tmp := t.TempDir()
 	srcRoot := filepath.Join(tmp, "disk1")
 	dstRoot := filepath.Join(tmp, "disk2")
 	entry := filepath.Join("share", "movie")
-
 	mustMkdirAll(t, filepath.Join(srcRoot, entry))
+	mustWriteFile(t, filepath.Join(srcRoot, entry, "file.mkv"), "x")
 	mustMkdirAll(t, dstRoot)
 
-	_, _, err := removeTransferredSource(&domain.Command{
-		Src:   srcRoot,
-		Dst:   dstRoot,
-		Entry: entry,
-	}, false)
-	if err == nil {
-		t.Fatalf("expected missing destination to be rejected")
+	result, err := removeWithSnapshot(t, &domain.Command{Src: srcRoot, Dst: dstRoot, Entry: entry}, deletionOptions{})
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	if _, statErr := os.Stat(filepath.Join(srcRoot, entry)); statErr != nil {
+	if result.Complete() {
+		t.Fatalf("missing destination must retain: %+v", result)
+	}
+	if _, statErr := os.Stat(filepath.Join(srcRoot, entry, "file.mkv")); statErr != nil {
 		t.Fatalf("source should remain after refused delete: %s", statErr)
 	}
 }
 
-func TestRemoveTransferredSourceRefusesSymlinkEscape(t *testing.T) {
+func TestVerifiedRemoveSourceRefusesSymlinkEscape(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink behavior differs on windows")
 	}
-
 	tmp := t.TempDir()
 	srcRoot := filepath.Join(tmp, "disk1")
 	dstRoot := filepath.Join(tmp, "disk2")
@@ -262,20 +257,14 @@ func TestRemoveTransferredSourceRefusesSymlinkEscape(t *testing.T) {
 	mustMkdirAll(t, filepath.Join(dstRoot, entry))
 	mustMkdirAll(t, outside)
 	mustWriteFile(t, filepath.Join(outside, "file.txt"), "outside")
-
 	if err := os.Symlink(outside, filepath.Join(srcRoot, entry)); err != nil {
 		t.Fatalf("unable to create symlink: %s", err)
 	}
 
-	_, _, err := removeTransferredSource(&domain.Command{
-		Src:   srcRoot,
-		Dst:   dstRoot,
-		Entry: entry,
-	}, false)
+	_, err := removeWithSnapshot(t, &domain.Command{Src: srcRoot, Dst: dstRoot, Entry: entry}, deletionOptions{})
 	if err == nil {
 		t.Fatalf("expected symlink escape to be rejected")
 	}
-
 	if _, statErr := os.Stat(filepath.Join(outside, "file.txt")); statErr != nil {
 		t.Fatalf("outside target should remain: %s", statErr)
 	}

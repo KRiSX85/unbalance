@@ -11,11 +11,12 @@ interface AuthStore {
   authenticated: boolean;
   username: string;
   csrfToken: string;
+  setupCodeElsewhere: boolean;
   error: string;
   actions: {
     load: () => Promise<void>;
     login: (username: string, password: string) => Promise<boolean>;
-    setup: (username: string, password: string) => Promise<boolean>;
+    setup: (code: string, password: string) => Promise<boolean>;
     logout: () => Promise<void>;
     clearError: () => void;
   };
@@ -30,6 +31,7 @@ export const useAuthStore = create<AuthStore>()(
     authenticated: false,
     username: 'admin',
     csrfToken: '',
+    setupCodeElsewhere: false,
     error: '',
     actions: {
       load: async () => {
@@ -43,6 +45,7 @@ export const useAuthStore = create<AuthStore>()(
             state.authenticated = status.authenticated;
             state.username = status.username || 'admin';
             state.csrfToken = status.csrfToken || '';
+            state.setupCodeElsewhere = status.setupCodeElsewhere === true;
             state.error = '';
           });
         } catch (e) {
@@ -74,14 +77,14 @@ export const useAuthStore = create<AuthStore>()(
           return false;
         }
       },
-      setup: async (username: string, password: string) => {
+      setup: async (code: string, password: string) => {
         try {
-          const status = await Api.setup(username, password);
+          const status = await Api.setup(code, password);
           set((state) => {
             state.enabled = status.enabled;
             state.configured = status.configured;
             state.authenticated = status.authenticated;
-            state.username = status.username || username;
+            state.username = status.username || state.username;
             state.csrfToken = status.csrfToken || '';
             state.error = '';
           });
@@ -121,4 +124,6 @@ export const useAuthenticated = () =>
   useAuthStore((state) => state.authenticated);
 export const useAuthUsername = () => useAuthStore((state) => state.username);
 export const useAuthCSRFToken = () => useAuthStore((state) => state.csrfToken);
+export const useSetupCodeElsewhere = () =>
+  useAuthStore((state) => state.setupCodeElsewhere);
 export const useAuthError = () => useAuthStore((state) => state.error);

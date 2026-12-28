@@ -15,6 +15,12 @@ const (
 	SessionFilename = "unbalanced.sessions"
 	LogFilename     = "unbalanced.log"
 	ScheduleFilename = "autogather_schedule.json"
+
+	// The first-password setup code: RAM-backed for the official instance, or
+	// SetupCodeDir/SetupCodeFilename inside a custom data directory.
+	DefaultSetupCodeFile = "/var/run/unbalanced/setup-code"
+	SetupCodeDir         = "setup"
+	SetupCodeFilename    = "setup-code"
 	RsyncArgs       = "-avPR"
 )
 
